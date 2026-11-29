@@ -54,14 +54,30 @@ on registration; check that it is not subject to **Deny log on as a batch job**.
 
 ## 2. Install the task
 
+Run `Get-ExecutionPolicy -List` and `Get-ExecutionPolicy` in the elevated
+Windows PowerShell session. The effective policy must permit both task scripts.
+If it is `Restricted`, stop: elevation does not permit script execution.
+Ask your Windows administrator for an approved policy that permits signed
+scripts. Under `AllSigned`, have both scripts signed by a trusted publisher and
+verify that `Get-AuthenticodeSignature` reports `Valid` before running either.
+Do not bypass or lower execution policy to install ADA.
+
+Set `$python` to the absolute path of a trusted, machine-wide Python
+executable. Leave the source checkout before running elevated Python commands.
+`-I` also keeps the working directory and user site-packages off Python's
+import path.
+
 ```powershell
+$python = 'C:\Program Files\Python313\python.exe' # Replace with your installed path.
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Set the trusted Python path first.' }
 $zip = Join-Path $root 'ada-deploy.zip'
 git archive --format=zip --output=$zip HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Could not export ADA.' }
 Expand-Archive -LiteralPath $zip -DestinationPath $app
-python -m venv "$app\.venv"
+Set-Location -LiteralPath $app
+& $python -I -m venv "$app\.venv"
 if ($LASTEXITCODE -ne 0) { throw 'Could not create the virtual environment.' }
-& "$app\.venv\Scripts\python.exe" -m pip install -r "$app\requirements.txt"
+& "$app\.venv\Scripts\python.exe" -I -m pip install -r "$app\requirements.txt"
 if ($LASTEXITCODE -ne 0) { throw 'Could not install dependencies.' }
 & "$app\scripts\windows\install_ada_task.ps1" -ServiceUser ada_svc `
     -Pythonw "$app\.venv\Scripts\pythonw.exe" -AppDir $app -SecretsFile $secret -DataDir $data
@@ -102,7 +118,8 @@ secrets or expose the loopback listener to troubleshoot.
 
 ## 4. Uninstall
 
-From elevated PowerShell run
+Check the effective execution policy and script signature as described in
+step 2 before running the uninstaller from elevated PowerShell:
 `& 'C:\ADA\app\scripts\windows\uninstall_ada_task.ps1'`. It disables, stops,
 and removes the registration if present. It leaves the account, secrets, logs,
 and database intact so you can back up or retire them separately.

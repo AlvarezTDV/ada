@@ -290,3 +290,114 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.assertTrue(removed.is_set())
         self.assertEqual([event.kind for event in seen], ["completed"])
         self.assertEqual(seen[0].payload, {"session_id": "ses_a", "diff_available": False})
+
+    def test_session_accepts_equivalent_casing_and_rejects_distinct_root(self):
+        other = Path(self.enterContext(TemporaryDirectory())).resolve()
+        make_git_metadata(other / ".git")
+        reported = self.path.swapcase() if os.name == "nt" else self.path
+        seen = []
+
+        def serve_ok(request):
+            path = request.url.path
+            if path == "/api/session/ses_case":
+                return httpx.Response(200, json={"data": {"id": "ses_case", "location": {"directory": reported}}})
+            if path == "/api/event":
+                return httpx.Response(200, content=frame("server.connected") +
+                                      frame("session.execution.started", sessionID="ses_case") +
+                                      frame("session.inbox.delivered", sessionID="ses_case", inboxID="msg_case") +
+                                      frame("session.execution.succeeded", sessionID="ses_case"))
+            if path == "/api/session/ses_case/prompt":
+                return httpx.Response(200, json={"data": {"id": "msg_case"}})
+            if path == "/api/session/ses_case/diff":
+                return httpx.Response(200, json={"data": []})
+            self.fail(path)
+
+        self.adapter(serve_ok).run_task(
+            replace(self.task, session_id="ses_case"), on_event=seen.append, cancel_event=Event(),
+        )
+        self.assertEqual([(e.kind, e.payload) for e in seen], [("completed", {"session_id": "ses_case"})])
+
+        def serve_distinct(request):
+            self.assertEqual(request.url.path, "/api/session/ses_other")
+            return httpx.Response(200, json={"data": {"id": "ses_other", "location": {"directory": str(other)}}})
+
+        with self.assertRaises(CapabilityError):
+            self.adapter(serve_distinct).run_task(
+                replace(self.task, session_id="ses_other"), on_event=lambda _: None, cancel_event=Event(),
+            )
+
+    def test_conflicting_concurrent_execution_and_cancelled_prompt_fail_closed(self):
+        cases = [
+            ("foreign_after_delivery", b"".join((
+                frame("server.connected"),
+                frame("session.execution.started", sessionID="ses_a"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_foreign"),
+                frame("session.execution.succeeded", sessionID="ses_a"),
+            )), True),
+            ("foreign_active_at_delivery", b"".join((
+                frame("server.connected"),
+                frame("session.execution.started", sessionID="ses_a"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_foreign"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a"),
+                frame("session.execution.succeeded", sessionID="ses_a"),
+            )), True),
+            ("duplicate_execution_started", b"".join((
+                frame("server.connected"),
+                frame("session.execution.started", sessionID="ses_a"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a"),
+                frame("session.execution.started", sessionID="ses_a"),
+                frame("session.execution.succeeded", sessionID="ses_a"),
+            )), True),
+            ("inbox_cancelled", b"".join((
+                frame("server.connected"),
+                frame("session.inbox.cancelled", sessionID="ses_a", inboxID="msg_a"),
+            )), False),
+        ]
+        for label, stream, expect_interrupt in cases:
+            with self.subTest(case=label):
+                calls, seen = [], []
+
+                def serve(request, stream=stream, calls=calls):
+                    path = request.url.path
+                    calls.append(path)
+                    if path == "/api/session/ses_a":
+                        return httpx.Response(200, json={"data": {"id": "ses_a", "location": {"directory": self.path}}})
+                    if path == "/api/event":
+                        return httpx.Response(200, content=stream)
+                    if path == "/api/session/ses_a/prompt":
+                        return httpx.Response(200, json={"data": {"id": "msg_a"}})
+                    if path == "/api/session/ses_a/interrupt":
+                        return httpx.Response(204)
+                    self.fail(path)
+
+                self.adapter(serve).run_task(
+                    replace(self.task, session_id="ses_a"), on_event=seen.append, cancel_event=Event(),
+                )
+                self.assertEqual([e.kind for e in seen], ["error"])
+                self.assertEqual(seen[0].payload.get("session_id"), "ses_a")
+                self.assertEqual("/api/session/ses_a/interrupt" in calls, expect_interrupt)
+
+    def test_terminal_diff_stream_or_os_error_preserves_completed_event(self):
+        for exc in (httpx.StreamError("truncated"), OSError("connection reset")):
+            with self.subTest(exc=type(exc).__name__):
+                seen = []
+
+                def serve(request, exc=exc):
+                    path = request.url.path
+                    if path == "/api/session":
+                        return httpx.Response(200, json={"data": {"id": "ses_a", "location": {"directory": self.path}}})
+                    if path == "/api/event":
+                        return httpx.Response(200, content=frame("server.connected") +
+                                              frame("session.execution.started", sessionID="ses_a") +
+                                              frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a") +
+                                              frame("session.execution.succeeded", sessionID="ses_a"))
+                    if path == "/api/session/ses_a/prompt":
+                        return httpx.Response(200, json={"data": {"id": "msg_a"}})
+                    if path == "/api/session/ses_a/diff":
+                        raise exc
+                    self.fail(path)
+
+                self.adapter(serve).run_task(self.task, on_event=seen.append, cancel_event=Event())
+                self.assertEqual([(e.kind, e.payload) for e in seen],
+                                 [("completed", {"session_id": "ses_a", "diff_available": False})])

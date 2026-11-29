@@ -2,12 +2,104 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Condition, Lock
 from uuid import uuid4
 
 from ada_core import AuthorizedProject
+
+_HEX_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+_INVALID_REF_CHARS = set(" ~^:?*[\\")
+
+
+class _ProjectGate:
+    """Per-project reader-writer gate with writer preference."""
+
+    def __init__(self):
+        self._cond = Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self.refs = 0
+
+    def acquire_shared(self):
+        with self._cond:
+            while self._writer or self._waiting_writers:
+                self._cond.wait()
+            self._readers += 1
+
+    def release_shared(self):
+        with self._cond:
+            self._readers -= 1
+            if self._readers == 0:
+                self._cond.notify_all()
+
+    def acquire_exclusive(self):
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+
+    def release_exclusive(self):
+        with self._cond:
+            self._writer = False
+            self._cond.notify_all()
+
+
+_GATES_LOCK = Lock()
+_PROJECT_GATES: dict[tuple[str, str], _ProjectGate] = {}
+
+
+@contextmanager
+def _project_gate(db_key: str, project_id: str, *, exclusive: bool):
+    key = (db_key, project_id)
+    with _GATES_LOCK:
+        gate = _PROJECT_GATES.get(key)
+        if gate is None:
+            gate = _ProjectGate()
+            _PROJECT_GATES[key] = gate
+        gate.refs += 1
+    try:
+        if exclusive:
+            gate.acquire_exclusive()
+        else:
+            gate.acquire_shared()
+        try:
+            yield
+        finally:
+            if exclusive:
+                gate.release_exclusive()
+            else:
+                gate.release_shared()
+    finally:
+        with _GATES_LOCK:
+            gate.refs -= 1
+            if gate.refs == 0 and _PROJECT_GATES.get(key) is gate:
+                del _PROJECT_GATES[key]
+
+
+def _valid_git_head(text: str) -> bool:
+    if _HEX_COMMIT_RE.fullmatch(text):
+        return True
+    if not text.startswith("ref: "):
+        return False
+    ref = text[5:]
+    if not ref.startswith("refs/") or ".." in ref or "@{" in ref or ref == "@":
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _INVALID_REF_CHARS for ch in ref):
+        return False
+    parts = ref.split("/")
+    return len(parts) >= 2 and all(
+        part and not part.startswith(".") and not part.endswith(".") and not part.endswith(".lock")
+        for part in parts
+    )
 
 
 def _local_resolve(path: Path) -> Path:
@@ -22,7 +114,7 @@ def project_root(path: str | Path) -> Path:
     try:
         root = _local_resolve(Path(path))
         git = root / ".git"
-        if root in (root.parent, Path.home().resolve()) or str(_local_resolve(git)) != str(git):
+        if root == root.parent or str(root) == str(Path.home().resolve()) or str(_local_resolve(git)) != str(git):
             raise ValueError
         if git.is_file():
             pointer = git.read_text(encoding="utf-8").strip()
@@ -30,8 +122,7 @@ def project_root(path: str | Path) -> Path:
                 raise ValueError
             git = _local_resolve(root / pointer.removeprefix("gitdir: "))
         head, common = git / "HEAD", git / "commondir"
-        if head.is_file() and re.fullmatch(r"ref: refs/\S+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}",
-                                          head.read_text(encoding="ascii").strip()):
+        if head.is_file() and _valid_git_head(head.read_text(encoding="utf-8").rstrip("\r\n")):
             metadata = _local_resolve(git / common.read_text(encoding="utf-8").strip()) if common.is_file() else git
             if (metadata / "objects").is_dir() and (metadata / "refs").is_dir():
                 return root
@@ -47,6 +138,7 @@ def _now() -> str:
 class SqliteProjectAllowlistStore:
     def __init__(self, db_path: str | Path = "ada_state.db"):
         self._path = Path(db_path).absolute()
+        self._gate_key = os.path.normcase(str(self._path.parent.resolve() / self._path.name))
 
     @contextmanager
     def _connect(self, *, create=False):
@@ -54,7 +146,8 @@ class SqliteProjectAllowlistStore:
             yield None
             return
         database = self._path.as_uri() + ("?mode=rwc" if create else "?mode=rw")
-        with closing(sqlite3.connect(database, uri=True)) as db, db:
+        with closing(sqlite3.connect(database, uri=True, timeout=5.0)) as db, db:
+            db.execute("PRAGMA busy_timeout = 5000")
             if create:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("""CREATE TABLE IF NOT EXISTS authorized_projects (
@@ -112,15 +205,30 @@ class SqliteProjectAllowlistStore:
 
     @contextmanager
     def admit_task(self, project_id: str):
-        with self._connect() as db:
-            if db is not None:
-                db.execute("BEGIN IMMEDIATE")
-            project = self.get_project(project_id) if db is not None else None
-            yield project, lambda: self._touch(db, project_id)
+        with _project_gate(self._gate_key, project_id, exclusive=False):
+            project = self.get_project(project_id)
+
+            def mark_used() -> bool:
+                try:
+                    return self.touch_last_used(project_id)
+                except sqlite3.Error:
+                    return False
+
+            yield project, mark_used
 
     def remove_project(self, identifier: str) -> bool:
         with self._connect() as db:
-            return db is not None and bool(db.execute("""DELETE FROM authorized_projects
-                WHERE ? IN (project_id, alias) AND 1 = (
-                    SELECT COUNT(*) FROM authorized_projects WHERE ? IN (project_id, alias)
-                )""", (identifier, identifier)).rowcount)
+            if db is None:
+                return False
+            rows = db.execute(
+                "SELECT project_id FROM authorized_projects WHERE ? IN (project_id, alias)",
+                (identifier,),
+            ).fetchall()
+        if len(rows) != 1:
+            return False
+        with _project_gate(self._gate_key, rows[0][0], exclusive=True):
+            with self._connect() as db:
+                return db is not None and bool(db.execute("""DELETE FROM authorized_projects
+                    WHERE ? IN (project_id, alias) AND 1 = (
+                        SELECT COUNT(*) FROM authorized_projects WHERE ? IN (project_id, alias)
+                    )""", (identifier, identifier)).rowcount)

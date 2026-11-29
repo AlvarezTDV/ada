@@ -48,8 +48,10 @@ separately with `opencode serve --hostname 127.0.0.1 --port 4096` and the same
 password. ADA uses Basic Auth (`opencode`) and accepts a custom loopback origin
 via `OPENCODE_SERVER_URL`. It does not start OpenCode or follow redirects.
 
-The adapter verifies the session's project before submitting a prompt and
-filters the global SSE feed to that session. V2 tool and execution events drive
+The adapter verifies the session's project before submitting a prompt,
+filters the global SSE feed to that session, correlates delivery by `inboxID`,
+and fails closed with interruption if another inbox delivery or overlapping
+execution occurs on the same session. V2 tool and execution events drive
 live logs and terminal events; session diffs supply changed files and patches.
 Only explicit replies to a pending request are sent (`approve` → `once`,
 `reject` → `reject`). Cancel closes the stream and requests session interruption.

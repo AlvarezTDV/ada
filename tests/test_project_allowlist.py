@@ -3,6 +3,7 @@ from io import StringIO
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
@@ -111,3 +112,67 @@ class ProjectAllowlistTests(unittest.TestCase):
         self.assertEqual((status, out.getvalue()), (1, ""))
         self.assertIn("local Git root", err.getvalue())
         self.assertEqual(db.read_bytes(), before)
+
+    def test_validates_git_head_refs_and_allows_unicode_branches(self):
+        git = self.root / ".git"
+        make_git_metadata(git)
+        for bad_head in (
+            "ref: refs/../../bad\n",
+            "ref: refs/heads/bad..name\n",
+            "ref: refs/heads/bad.lock\n",
+            "ref: refs/heads/bad/\n",
+            "ref: refs/heads/bad name\n",
+            "ref: refs/heads/bad@{1}\n",
+            "ref: refs/\n",
+        ):
+            (git / "HEAD").write_text(bad_head, encoding="utf-8")
+            with self.subTest(head=bad_head), self.assertRaises(ValueError):
+                self.store.add_project(self.root)
+        (git / "HEAD").write_text("ref: refs/heads/café\n", encoding="utf-8")
+        project = self.store.add_project(self.root, "cafe")
+        self.assertEqual(project.canonical_path, str(self.root))
+        self.assertTrue(self.store.remove_project(project.project_id))
+        (git / "HEAD").write_text("a" * 40 + "\n", encoding="utf-8")
+        detached = self.store.add_project(self.root, "detached")
+        self.assertEqual(detached.canonical_path, str(self.root))
+
+    def test_admit_task_serializes_same_project_without_blocking_unrelated_projects(self):
+        first, second, third = (self.root / name for name in ("first", "second", "third"))
+        for root in (first, second, third):
+            make_git_metadata(root / ".git")
+        p1 = self.store.add_project(first, "first")
+        p2 = self.store.add_project(second, "second")
+        admitted, release, removal_started, removed_p1 = Event(), Event(), Event(), Event()
+
+        def hold_admission():
+            with self.store.admit_task(p1.project_id) as (project, mark_used):
+                self.assertEqual(project, p1)
+                admitted.set()
+                self.assertTrue(release.wait(3))
+                self.assertTrue(mark_used())
+
+        def remove_first():
+            removal_started.set()
+            if self.store.remove_project(p1.project_id):
+                removed_p1.set()
+
+        holder = Thread(target=hold_admission)
+        remover = Thread(target=remove_first)
+        holder.start()
+        try:
+            self.assertTrue(admitted.wait(2))
+            self.assertTrue(self.store.remove_project(p2.project_id))
+            p3 = self.store.add_project(third, "third")
+            with self.store.admit_task(p3.project_id) as (project, mark_used):
+                self.assertEqual(project, p3)
+                self.assertTrue(mark_used())
+            remover.start()
+            self.assertTrue(removal_started.wait(1))
+            self.assertFalse(removed_p1.wait(0.15), "Removal overtook same-project admission")
+        finally:
+            release.set()
+            holder.join(3)
+            if remover.ident is not None:
+                remover.join(3)
+        self.assertTrue(removed_p1.is_set())
+        self.assertIsNone(self.store.get_project(p1.project_id))

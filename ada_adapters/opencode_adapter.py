@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import re
 from threading import Event, Lock, Thread
 
@@ -18,7 +17,10 @@ from .projects_sqlite import SqliteProjectAllowlistStore, project_root
 _HOSTS = ("127.0.0.1", "localhost")
 _DEFAULT_URL = "http://127.0.0.1:4096"
 _TOOL_EVENTS = {"session.tool.called", "session.tool.success", "session.tool.failed"}
+_TERMINAL_EVENTS = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_TRANSPORT_ERRORS = (httpx.HTTPError, httpx.StreamError, OSError)
+_TASK_ERRORS = (*_TRANSPORT_ERRORS, ValueError, KeyError, TypeError)
 
 
 def _settings(base_url):
@@ -136,8 +138,13 @@ class OpenCodeAgentAdapter:
             response = self._http("POST", "/api/session", json={"location": {"directory": str(directory)}})
         session = response.json()["data"]
         sid = session["id"]
+        raw_dir = session["location"]["directory"]
+        try:
+            session_dir = project_root(raw_dir) if isinstance(raw_dir, str) else None
+        except ValueError:
+            session_dir = None
         if (not _opaque_id(sid, "ses") or (session_id and sid != session_id)
-                or str(Path(session["location"]["directory"])) != str(directory)):
+                or session_dir is None or str(session_dir) != str(directory)):
             raise self._error("OpenCode session does not belong to the authorized project.", ErrorCode.PERMISSION_DENIED)
         times = session.get("time", {})
         if times.get("busy", 0) > times.get("idle", 0):
@@ -160,7 +167,7 @@ class OpenCodeAgentAdapter:
             finally:
                 with self._lock:
                     del self._active[sid]
-        except (httpx.HTTPError, httpx.StreamError, ValueError, KeyError, TypeError, OSError):
+        except _TASK_ERRORS:
             outcome = AgentEvent("error", {"message": "OpenCode request or event stream failed."})
         if outcome is not None and not cancel_event.is_set():
             on_event(outcome)
@@ -177,7 +184,7 @@ class OpenCodeAgentAdapter:
                 may_be_running.clear()
             try:
                 self._http("POST", session + "/interrupt")
-            except httpx.HTTPError:
+            except _TRANSPORT_ERRORS:
                 interrupt_failures.append(self._error(
                     "OpenCode session interruption could not be confirmed.", uncertain=True,
                 ))
@@ -195,16 +202,53 @@ class OpenCodeAgentAdapter:
                     mark_used()
                 if cancel.is_set():
                     return None
-                delivered, previous_diff = False, []
+                delivered = execution_active = own_execution_started = foreign_in_execution = False
+                previous_diff = []
                 for frame in frames:
                     if cancel.is_set():
                         break
                     kind, data = frame["type"], frame["data"]
                     if data.get("sessionID") != sid:
                         continue
-                    if kind == "session.inbox.delivered" and data.get("inboxID") == message_id:
-                        delivered = True
+                    if kind == "session.execution.started":
+                        if delivered:
+                            if own_execution_started:
+                                return AgentEvent("error", {
+                                    "session_id": sid,
+                                    "message": "OpenCode session had conflicting concurrent execution.",
+                                })
+                            own_execution_started = True
+                        execution_active = True
+                        continue
+                    if kind == "session.inbox.cancelled" and data.get("inboxID") == message_id:
+                        may_be_running.clear()
+                        return AgentEvent("error", {
+                            "session_id": sid,
+                            "message": "OpenCode prompt was cancelled before execution.",
+                        })
+                    if kind == "session.inbox.delivered":
+                        inbox_id = data.get("inboxID")
+                        if inbox_id == message_id:
+                            if delivered or foreign_in_execution:
+                                return AgentEvent("error", {
+                                    "session_id": sid,
+                                    "message": "OpenCode session had conflicting concurrent execution.",
+                                })
+                            delivered = True
+                            if execution_active:
+                                own_execution_started = True
+                        elif delivered:
+                            return AgentEvent("error", {
+                                "session_id": sid,
+                                "message": "OpenCode session had conflicting concurrent execution.",
+                            })
+                        else:
+                            foreign_in_execution = True
+                        continue
                     if not delivered:
+                        if kind in _TERMINAL_EVENTS:
+                            execution_active = False
+                            foreign_in_execution = False
                         continue
                     if kind in _TOOL_EVENTS:
                         emit(AgentEvent("log", {"type": kind, "id": data["id"]}))
@@ -220,7 +264,7 @@ class OpenCodeAgentAdapter:
                         try:
                             diff = self._http("GET", session + "/diff", params={"from": message_id}).json()["data"]
                             files = [item["file"] for item in diff]
-                        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                        except _TASK_ERRORS:
                             if terminal:
                                 return AgentEvent("completed", {"session_id": sid, "diff_available": False})
                             raise
@@ -246,7 +290,7 @@ class OpenCodeAgentAdapter:
             raise
         except _NOT_SENT:
             raise
-        except httpx.TransportError:
+        except (httpx.TransportError, httpx.StreamError, OSError):
             may_be_running.set()
             raise
         may_be_running.set()
@@ -281,7 +325,7 @@ class OpenCodeAgentAdapter:
         except _NOT_SENT:
             not_sent = True
             raise self._error("OpenCode permission reply was not sent.", ErrorCode.NETWORK_UNAVAILABLE) from None
-        except httpx.HTTPError:
+        except _TRANSPORT_ERRORS:
             raise self._error("OpenCode permission reply could not be confirmed.", uncertain=True) from None
         finally:
             with self._lock:

@@ -10,6 +10,12 @@ import ada_projects
 from ada_adapters.projects_sqlite import SqliteProjectAllowlistStore
 
 
+def make_git_metadata(path):
+    (path / "objects").mkdir(parents=True)
+    (path / "refs").mkdir()
+    (path / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+
+
 class ProjectAllowlistTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -17,7 +23,7 @@ class ProjectAllowlistTests(unittest.TestCase):
         self.store = SqliteProjectAllowlistStore(self.db)
 
     def test_rejects_missing_roots_and_children_without_their_own_git(self):
-        (self.root / ".git").mkdir()
+        make_git_metadata(self.root / ".git")
         (self.root / "child").mkdir()
         for path in (self.root / "missing", self.root / "child"):
             with self.subTest(path=path), self.assertRaises(ValueError):
@@ -26,11 +32,29 @@ class ProjectAllowlistTests(unittest.TestCase):
             self.store.add_project(self.root)
         self.assertEqual(self.store.list_projects(), ())
 
+    def test_git_markers_and_canonical_home(self):
+        marker = self.root / ".git"
+        marker.touch()
+        with self.assertRaises(ValueError):
+            self.store.add_project(self.root)
+        marker.write_text("gitdir: missing\n", encoding="ascii")
+        with self.assertRaises(ValueError):
+            self.store.add_project(self.root)
+        gitdir = self.root / "metadata"
+        make_git_metadata(gitdir)
+        marker.write_text("gitdir: metadata\n", encoding="ascii")
+        with patch("pathlib.Path.home", return_value=gitdir / ".."), self.assertRaises(ValueError):
+            self.store.add_project(self.root)
+
     def test_persists_git_directory_and_file_sorts_and_removes(self):
         first, second = (self.root / name for name in ("zeta", "alpha"))
         first.mkdir()
         second.mkdir()
-        (first / ".git").mkdir()
+        make_git_metadata(first / ".git")
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        (worktree / "commondir").write_text("../zeta/.git\n", encoding="ascii")
+        (worktree / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
         (second / ".git").write_text("gitdir: ../worktree", encoding="utf-8")
         with patch("ada_adapters.projects_sqlite._now", return_value="2026-11-29T12:00:00+00:00"):
             zeta = self.store.add_project(first / ".." / "zeta")
@@ -51,7 +75,7 @@ class ProjectAllowlistTests(unittest.TestCase):
         self.assertEqual(self.store.list_projects(), ())
 
     def test_cli_add_list_and_remove_use_the_local_database(self):
-        (self.root / ".git").mkdir()
+        make_git_metadata(self.root / ".git")
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(ada_projects.main(["add", str(self.root), "--alias", "ada"], self.db), 0)
@@ -65,7 +89,7 @@ class ProjectAllowlistTests(unittest.TestCase):
     def test_alias_cannot_shadow_another_project_id(self):
         first, second = self.root / "first", self.root / "second"
         for root in (first, second):
-            (root / ".git").mkdir(parents=True)
+            make_git_metadata(root / ".git")
         first_project = self.store.add_project(first)
         before = self.db.read_bytes()
         out, err = StringIO(), StringIO()

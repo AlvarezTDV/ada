@@ -5,10 +5,12 @@ dispose adapters; the runtime owns the independent lifecycle contract. Audio
 input is an encoded byte payload whose format is agreed with the adapter.
 """
 
-from typing import Protocol, runtime_checkable
+from contextlib import AbstractContextManager
+from threading import Event
+from typing import Callable, Protocol, runtime_checkable
 
 from .domain import (
-    AuthorizedProject,
+    AgentEvent, AgentPermissionDecision, AgentTaskRequest, AuthorizedProject,
     ChatMessage, CompletionRequest, CompletionResponse, MemoryItem, SessionSummary, SpeechOutputReport,
     WebNavigationRequest, WebNavigationResponse,
 )
@@ -92,3 +94,13 @@ class ProjectRegistryPort(Protocol):
     def get_project(self, project_id: str) -> AuthorizedProject | None: ...
     def touch_last_used(self, project_id: str) -> bool: ...
     def remove_project(self, identifier: str) -> bool: ...
+    def admit_task(self, project_id: str) -> AbstractContextManager[tuple[AuthorizedProject | None, Callable[[], bool]]]:
+        """Serialize admission with removal; call the yielded updater only after acceptance."""
+        ...
+
+
+@runtime_checkable
+class CodingAgentPort(Protocol):
+    def run_task(self, request: AgentTaskRequest, *, on_event: Callable[[AgentEvent], None],
+                 cancel_event: Event) -> None: ...
+    def reply_permission(self, decision: AgentPermissionDecision) -> None: ...

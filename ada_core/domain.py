@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal
 
 
 class TurnMode(str, Enum):
@@ -85,3 +86,24 @@ class AuthorizedProject:
     canonical_path: str
     created_at: str
     last_used_at: str
+
+
+@dataclass(frozen=True)
+class AgentTaskRequest:
+    project_id: str
+    project_alias: str
+    project_path: str
+    prompt: str
+    session_id: str = ""
+
+
+@dataclass(frozen=True)
+class AgentEvent:
+    kind: Literal["log", "files", "diff", "permission_asked", "completed", "error"]
+    payload: dict[str, object]
+
+
+@dataclass(frozen=True)
+class AgentPermissionDecision:
+    permission_id: str
+    decision: Literal["approve", "reject"]

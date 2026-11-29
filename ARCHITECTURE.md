@@ -31,14 +31,30 @@ boundary, **not a sandbox or an in-process thread terminator**.
 | Memory | `memory_sqlite.py` / `memory.py` | Relevant bounded recall; atomic save/delete batches and actual committed results. |
 | STT / TTS | `voice_adapters.py` / `stt_worker.py`, `voice.py` | Independent lazy lifetimes: supervised microphone/Whisper subprocess; separate speech-output engine. |
 | Navigation | `browser_navigation_adapter.py` / isolated browser worker | Explicit URL/task only; output never enters memory, chat history, or TTS. |
+| `CapabilityKind.AGENT` | `CodingAgentPort` / `OpenCodeAgentAdapter` | Non-idempotent tasks, scoped to the local project allowlist. Never retry a prompt automatically. |
 
 ### Local coding projects
 
 Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <alias|id>`
 on the ADA host from the same working directory as ADA. `ProjectRegistryPort`
 stores exact canonical Git roots in `ada_state.db`; a parent repository is not
-enough. Home and drive roots are not eligible. Removing a record blocks new
-tasks for that project; it does not delete the repository or stop an active task.
+enough. Git metadata must be valid; home and drive roots are not eligible.
+Removal and prompt admission are serialized. Removing a record blocks new
+tasks without deleting the repository or stopping an admitted task.
+
+With `OPENCODE_SERVER_PASSWORD` configured, `/estado` lists `agent.opencode`.
+Its probe checks configuration, not server reachability. Start OpenCode 2.4.2
+separately with `opencode serve --hostname 127.0.0.1 --port 4096` and the same
+password. ADA uses Basic Auth (`opencode`) and accepts a custom loopback origin
+via `OPENCODE_SERVER_URL`. It does not start OpenCode or follow redirects.
+
+The adapter verifies the session's project before submitting a prompt and
+filters the global SSE feed to that session. V2 tool and execution events drive
+live logs and terminal events; session diffs supply changed files and patches.
+Only explicit replies to a pending request are sent (`approve` → `once`,
+`reject` → `reject`). Cancel closes the stream and requests session interruption.
+The allowlist is not a filesystem sandbox; OpenCode still enforces its own
+tool permissions. No project or agent HTTP routes are added here.
 
 ### Headless composition
 

@@ -1,5 +1,7 @@
 """Replaceable capability implementations; construction performs no I/O."""
 
+import os
+
 from .memory_sqlite import SqliteMemoryAdapter
 from .reasoning_adapters import GroqChainReasoningAdapter, OllamaReasoningAdapter
 from .voice_adapters import EdgeLocalTTSAdapter, WhisperPushToTalkAdapter
@@ -33,3 +35,7 @@ def register_default_adapters(registry, *, provider="groq", voice_factory=None, 
         BrowserUseNavigationAdapter(browser_runner=browser_runner),
     ):
         registry.register(adapter.manifest, lambda adapter=adapter: adapter, probe=adapter.probe)
+    if os.getenv("OPENCODE_SERVER_PASSWORD"):
+        from .opencode_adapter import OpenCodeAgentAdapter
+
+        registry.register(OpenCodeAgentAdapter.manifest, OpenCodeAgentAdapter, probe=OpenCodeAgentAdapter.probe)

@@ -3,7 +3,7 @@
 CORE_CONTRACT_VERSION = 1
 
 from .domain import (
-    AuthorizedProject,
+    AgentEvent, AgentPermissionDecision, AgentTaskRequest, AuthorizedProject,
     ChatMessage, CompletionRequest, CompletionResponse, MemoryItem,
     SessionMode, SessionSummary, SpeechOutputReport, TurnMode, WebNavigationRequest, WebNavigationResponse,
 )
@@ -11,7 +11,7 @@ from .errors import CapabilityError, CapabilityKind, ErrorCode, SideEffectProfil
 from .jobs import JobBusy, JobCancelled, JobEvent, JobFailed, JobManager, JobRecord, JobState
 from .manifest import ExecutionModel, ExtensionManifest, PermissionSet
 from .ports import (
-    ProjectRegistryPort,
+    CodingAgentPort, ProjectRegistryPort,
     ConversationStorePort, ExtensionLifecyclePort, InteractiveSpeechInputPort, MemoryCommandPort, MemoryPort,
     ReasoningPort, SpeechInputPort,
     SpeechOutputPort, WebNavigationPort,
@@ -21,7 +21,8 @@ from .orchestrator import SessionOrchestrator, SessionResult
 from .session_manager import SessionManager
 
 __all__ = [
-    "AuthorizedProject", "ProjectRegistryPort",
+    "AgentEvent", "AgentPermissionDecision", "AgentTaskRequest", "AuthorizedProject",
+    "CodingAgentPort", "ProjectRegistryPort",
     "CORE_CONTRACT_VERSION", "ChatMessage", "CompletionRequest", "CompletionResponse",
     "MemoryItem", "SpeechOutputReport", "TurnMode", "WebNavigationRequest",
     "WebNavigationResponse", "CapabilityError", "CapabilityKind", "ErrorCode",

@@ -3,22 +3,38 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import sqlite3
 from uuid import uuid4
 
 from ada_core import AuthorizedProject
 
 
+def _local_resolve(path: Path) -> Path:
+    if not path.drive.startswith("\\\\"):
+        resolved = path.resolve(strict=True)
+        if not resolved.drive.startswith("\\\\"):
+            return resolved
+    raise ValueError("Path must be local.")
+
+
 def project_root(path: str | Path) -> Path:
     try:
-        candidate = Path(path)
-        if candidate.drive.startswith("\\\\"):
-            raise ValueError
-        root = candidate.resolve(strict=True)
+        root = _local_resolve(Path(path))
         git = root / ".git"
-        if (not root.drive.startswith("\\\\") and root not in (root.parent, Path.home())
-                and root.is_dir() and git.resolve(strict=True) == git and (git.is_dir() or git.is_file())):
-            return root
+        if root in (root.parent, Path.home().resolve()) or str(_local_resolve(git)) != str(git):
+            raise ValueError
+        if git.is_file():
+            pointer = git.read_text(encoding="utf-8").strip()
+            if not pointer.startswith("gitdir: "):
+                raise ValueError
+            git = _local_resolve(root / pointer.removeprefix("gitdir: "))
+        head, common = git / "HEAD", git / "commondir"
+        if head.is_file() and re.fullmatch(r"ref: refs/\S+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}",
+                                          head.read_text(encoding="ascii").strip()):
+            metadata = _local_resolve(git / common.read_text(encoding="utf-8").strip()) if common.is_file() else git
+            if (metadata / "objects").is_dir() and (metadata / "refs").is_dir():
+                return root
     except (OSError, RuntimeError, ValueError):
         pass
     raise ValueError("Project must be a local Git root with its own .git file or directory, not a home or drive root.")
@@ -86,9 +102,21 @@ class SqliteProjectAllowlistStore:
 
     def touch_last_used(self, project_id: str) -> bool:
         with self._connect() as db:
-            return db is not None and bool(db.execute(
-                "UPDATE authorized_projects SET last_used_at = ? WHERE project_id = ?", (_now(), project_id),
-            ).rowcount)
+            return self._touch(db, project_id)
+
+    @staticmethod
+    def _touch(db, project_id):
+        return db is not None and bool(db.execute(
+            "UPDATE authorized_projects SET last_used_at = ? WHERE project_id = ?", (_now(), project_id),
+        ).rowcount)
+
+    @contextmanager
+    def admit_task(self, project_id: str):
+        with self._connect() as db:
+            if db is not None:
+                db.execute("BEGIN IMMEDIATE")
+            project = self.get_project(project_id) if db is not None else None
+            yield project, lambda: self._touch(db, project_id)
 
     def remove_project(self, identifier: str) -> bool:
         with self._connect() as db:

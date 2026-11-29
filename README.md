@@ -123,6 +123,12 @@ data access, follow the [private Tailscale Serve setup](docs/MOBILE_TAILSCALE_SE
   `POST /sessions/{id}/chat` with `{"text":"..."}` to chat, and
   `DELETE /sessions/{id}` to delete one. `GET /status` returns redacted diagnostics.
 
+### Windows startup without sign-in
+
+Follow the [Windows background setup](docs/WINDOWS_BACKGROUND_SETUP.md) to run ADA
+at boot under a dedicated standard account with NTFS-protected secrets, rotating
+logs, and restart on failure. The background entrypoint still binds only to loopback.
+
 ### Interaction Controls
 - **Text:** Type next to the `🔴 > ` prompt and press `ENTER`.
 - **Diagnostics:** Type `/estado` to inspect registered extensions, their enabled/compatible/available status, failure reasons, and the last confirmed model.

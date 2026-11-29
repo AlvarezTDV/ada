@@ -32,6 +32,14 @@ boundary, **not a sandbox or an in-process thread terminator**.
 | STT / TTS | `voice_adapters.py` / `stt_worker.py`, `voice.py` | Independent lazy lifetimes: supervised microphone/Whisper subprocess; separate speech-output engine. |
 | Navigation | `browser_navigation_adapter.py` / isolated browser worker | Explicit URL/task only; output never enters memory, chat history, or TTS. |
 
+### Local coding projects
+
+Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <alias|id>`
+on the ADA host from the same working directory as ADA. `ProjectRegistryPort`
+stores exact canonical Git roots in `ada_state.db`; a parent repository is not
+enough. Home and drive roots are not eligible. Removing a record blocks new
+tasks for that project; it does not delete the repository or stop an active task.
+
 ### Headless composition
 
 Hosts without a terminal call `create_session(headless=True)` and render the

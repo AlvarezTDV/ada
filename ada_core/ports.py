@@ -8,6 +8,7 @@ input is an encoded byte payload whose format is agreed with the adapter.
 from typing import Protocol, runtime_checkable
 
 from .domain import (
+    AuthorizedProject,
     ChatMessage, CompletionRequest, CompletionResponse, MemoryItem, SessionSummary, SpeechOutputReport,
     WebNavigationRequest, WebNavigationResponse,
 )
@@ -82,3 +83,12 @@ class SpeechOutputPort(Protocol):
 @runtime_checkable
 class WebNavigationPort(Protocol):
     def navigate(self, request: WebNavigationRequest) -> WebNavigationResponse: ...
+
+
+@runtime_checkable
+class ProjectRegistryPort(Protocol):
+    def add_project(self, path: str, alias: str | None = None) -> AuthorizedProject: ...
+    def list_projects(self) -> tuple[AuthorizedProject, ...]: ...
+    def get_project(self, project_id: str) -> AuthorizedProject | None: ...
+    def touch_last_used(self, project_id: str) -> bool: ...
+    def remove_project(self, identifier: str) -> bool: ...

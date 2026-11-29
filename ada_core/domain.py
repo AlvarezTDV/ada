@@ -76,3 +76,12 @@ class WebNavigationRequest:
 class WebNavigationResponse:
     text: str
     url: str
+
+
+@dataclass(frozen=True)
+class AuthorizedProject:
+    project_id: str
+    alias: str
+    canonical_path: str
+    created_at: str
+    last_used_at: str

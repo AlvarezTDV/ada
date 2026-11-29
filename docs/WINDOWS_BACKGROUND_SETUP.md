@@ -58,9 +58,11 @@ Run `Get-ExecutionPolicy -List` and `Get-ExecutionPolicy` in the elevated
 Windows PowerShell session. The effective policy must permit both task scripts.
 If it is `Restricted`, stop: elevation does not permit script execution.
 Ask your Windows administrator for an approved policy that permits signed
-scripts. Under `AllSigned`, have both scripts signed by a trusted publisher and
-verify that `Get-AuthenticodeSignature` reports `Valid` before running either.
-Do not bypass or lower execution policy to install ADA.
+scripts. Do not bypass or lower execution policy to install ADA. Under
+`AllSigned`, signing scripts only in the working copy does not include those
+signatures in `git archive HEAD`; sign both extracted scripts under
+`$app\scripts\windows\` and verify their signatures **after extracting the
+archive and before running either script**.
 
 Set `$python` to the absolute path of a trusted, machine-wide Python
 executable. Leave the source checkout before running elevated Python commands.
@@ -79,6 +81,23 @@ Set-Location -LiteralPath $app
 if ($LASTEXITCODE -ne 0) { throw 'Could not create the virtual environment.' }
 & "$app\.venv\Scripts\python.exe" -I -m pip install -r "$app\requirements.txt"
 if ($LASTEXITCODE -ne 0) { throw 'Could not install dependencies.' }
+```
+
+Under `AllSigned`, have a trusted publisher sign both extracted scripts
+(`$app\scripts\windows\install_ada_task.ps1` and
+`$app\scripts\windows\uninstall_ada_task.ps1`) now, after `Expand-Archive`, and
+verify that `Get-AuthenticodeSignature` reports `Valid` for both before running
+either script:
+
+```powershell
+Get-AuthenticodeSignature -LiteralPath `
+    "$app\scripts\windows\install_ada_task.ps1", `
+    "$app\scripts\windows\uninstall_ada_task.ps1"
+```
+
+Then register the task:
+
+```powershell
 & "$app\scripts\windows\install_ada_task.ps1" -ServiceUser ada_svc `
     -Pythonw "$app\.venv\Scripts\pythonw.exe" -AppDir $app -SecretsFile $secret -DataDir $data
 ```

@@ -39,11 +39,15 @@ Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <a
 on the ADA host with the same user account and data directory as ADA.
 The allowlist uses `%LOCALAPPDATA%/ada/projects.db` on Windows and
 `$XDG_DATA_HOME/ada/projects.db` on POSIX. Unset or nonlocal/relative values
-fall back to `~/AppData/Local` or `~/.local/share` as the data directory.
+fall back to `~/AppData/Local` or `~/.local/share` as the data directory, and
+a default database path inside any Git repository is rejected.
 The allowlist never trusts `ada_state.db` from the working directory by default.
 `ProjectRegistryPort` accepts only exact canonical Git roots, not a parent
-repository, a bare repository, a home or drive root, or a mismatched worktree.
-Git config includes are bounded to local files within the project or its Git metadata.
+repository, a bare repository, a home or drive root, or a mismatched worktree
+(`core.worktree` or `GIT_WORK_TREE`/`GIT_DIR`/`GIT_COMMON_DIR`).
+Only active Git configuration is evaluated (`config`, active `include`/`includeIf`,
+and `config.worktree` only when `core.repositoryformatversion >= 1` and
+`extensions.worktreeConfig` is enabled).
 Removal and prompt admission are serialized per project inside the ADA process
 without creating sidecar lock files. Removing a record blocks new admissions
 without deleting the repository or stopping an admitted task; a separate CLI

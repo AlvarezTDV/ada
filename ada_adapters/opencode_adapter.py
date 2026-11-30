@@ -211,6 +211,8 @@ class OpenCodeAgentAdapter:
                     try:
                         response = self._submit_prompt(session, request.prompt, may_be_running)
                         message_id = response.json()["data"]["id"]
+                        if not isinstance(message_id, str) or not message_id:
+                            raise ValueError("OpenCode prompt response did not include an inbox ID.")
                     except BaseException:
                         interrupt()
                         raise

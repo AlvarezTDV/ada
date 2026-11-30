@@ -503,3 +503,25 @@ class OpenCodeAdapterTests(unittest.TestCase):
         with self.assertRaises(CapabilityError) as ctx:
             self.adapter(serve_unconfirmed).run_task(uncertain_task, on_event=self.fail, cancel_event=Event())
         self.assertTrue(ctx.exception.side_effect_uncertain)
+
+        null_id_calls, null_id_seen = [], []
+
+        def serve_null_id(request):
+            path = request.url.path
+            null_id_calls.append(path)
+            if path == "/api/session":
+                return httpx.Response(200, json={"data": {"id": "ses_c", "location": {"directory": self.path}}})
+            if path == "/api/event":
+                return httpx.Response(200, content=frame("server.connected") +
+                                      frame("session.execution.started", sessionID="ses_c") +
+                                      frame("session.inbox.delivered", sessionID="ses_c") +
+                                      frame("session.execution.succeeded", sessionID="ses_c"))
+            if path == "/api/session/ses_c/prompt":
+                return httpx.Response(200, json={"data": {"id": None}})
+            if path == "/api/session/ses_c/interrupt":
+                return httpx.Response(204)
+            self.fail(path)
+
+        self.adapter(serve_null_id).run_task(uncertain_task, on_event=null_id_seen.append, cancel_event=Event())
+        self.assertEqual([e.kind for e in null_id_seen], ["error"])
+        self.assertIn("/api/session/ses_c/interrupt", null_id_calls)

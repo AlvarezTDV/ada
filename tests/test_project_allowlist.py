@@ -93,8 +93,12 @@ class ProjectAllowlistTests(unittest.TestCase):
         make_git_metadata(self.root / ".git")
         self.store.add_project(self.root, "checkout")
         before = self.db.read_bytes()
-        data = self.root / "user-data"
+        data = Path(self.enterContext(TemporaryDirectory())).resolve() / "user-data"
         variable = "LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+        for inside_checkout in (self.root, self.root / "nested"):
+            with self.subTest(data_dir=inside_checkout), patch.dict(os.environ, {variable: str(inside_checkout)}):
+                with self.assertRaisesRegex(ValueError, "inside a Git repository"):
+                    SqliteProjectAllowlistStore()
         with chdir(self.root), patch.dict(os.environ, {variable: str(data)}):
             store = SqliteProjectAllowlistStore()
             self.assertEqual(store.list_projects(), ())
@@ -133,16 +137,24 @@ class ProjectAllowlistTests(unittest.TestCase):
             ("config.worktree", "[core]\nbare = true\n"),
             ("common/config", "[core]\nworktree = ../../foreign\n"),
             ("included", "[core]\nworktree = ../../foreign\n"),
+            ("cond_included", "[core]\nworktree = ../../foreign\n"),
         ):
             with self.subTest(filename=filename):
                 root = self.root / filename.replace("/", "-")
                 git = root / ".git"
                 make_git_metadata(git)
+                if filename == "config.worktree":
+                    (git / "config").write_text(
+                        "[core]\nrepositoryformatversion = 1\n[extensions]\nworktreeConfig = true\n",
+                        encoding="ascii",
+                    )
                 if filename == "common/config":
                     make_git_metadata(git / "common")
                     (git / "commondir").write_text("common\n", encoding="ascii")
                 if filename == "included":
                     (git / "config").write_text("[include]\npath = included\n", encoding="ascii")
+                if filename == "cond_included":
+                    (git / "config").write_text('[includeIf "gitdir:./"]\npath = cond_included\n', encoding="ascii")
                 (git / filename).write_text(value, encoding="ascii")
                 with self.assertRaisesRegex(ValueError, "local Git root"):
                     self.store.add_project(root)
@@ -155,6 +167,52 @@ class ProjectAllowlistTests(unittest.TestCase):
         (git / "config").write_text('[include]\npath = "local settings"\n', encoding="ascii")
         (git / "local settings").write_text('[core]\nworktree = ".." ; root\nbare = off\n', encoding="ascii")
         self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
+
+    def test_ignores_inactive_config_worktree_and_inactive_include_if(self):
+        git = self.root / ".git"
+        make_git_metadata(git)
+        (git / "config.worktree").write_text("[core]\nbare = true\n", encoding="ascii")
+        (git / "foreign.cfg").write_text("[core]\nbare = true\n", encoding="ascii")
+        (git / "config").write_text(
+            '[includeIf "gitdir:~/unrelated-other/"]\n'
+            'path = ~/outside.gitconfig\n'
+            '[includeIf "onbranch:other"]\n'
+            'path = foreign.cfg\n'
+            '[alias]\n'
+            'lg = log --format="%C(auto)\\s%h"\n',
+            encoding="ascii",
+        )
+        self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
+
+    def test_git_pointer_preserves_trailing_space_and_checks_git_env(self):
+        pointer_file = self.root / "gitfile"
+        pointer_file.write_text("gitdir: meta \n", encoding="utf-8")
+        self.assertEqual(projects_sqlite._read_git_pointer(pointer_file, prefix="gitdir: "), "meta ")
+        common_file = self.root / "commondir"
+        common_file.write_text("common \r\n", encoding="utf-8")
+        self.assertEqual(projects_sqlite._read_git_pointer(common_file), "common ")
+        pointer_file.write_text("gitdir: meta\nextra\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            projects_sqlite._read_git_pointer(pointer_file, prefix="gitdir: ")
+
+        repo, foreign = self.root / "repo", self.root / "foreign"
+        make_git_metadata(repo / ".git")
+        make_git_metadata(foreign / ".git")
+        for env in (
+            {"GIT_WORK_TREE": str(foreign)},
+            {"GIT_DIR": str(foreign / ".git")},
+            {"GIT_COMMON_DIR": str(foreign / ".git")},
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                with self.assertRaisesRegex(ValueError, "local Git root"):
+                    self.store.add_project(repo)
+        matching = {
+            "GIT_WORK_TREE": str(repo),
+            "GIT_DIR": str(repo / ".git"),
+            "GIT_COMMON_DIR": str(repo / ".git"),
+        }
+        with patch.dict(os.environ, matching):
+            self.assertEqual(self.store.add_project(repo).canonical_path, str(repo))
 
     def test_alias_cannot_shadow_another_project_id(self):
         first, second = self.root / "first", self.root / "second"

@@ -141,63 +141,173 @@ def _git_config_lines(text: str):
         raise ValueError("Unterminated Git config continuation.")
 
 
-def _git_config_path(base: Path, value: str) -> Path:
+def _git_config_path(base: Path, value: str, *, allow_home: bool = False) -> Path:
+    if not value or value.startswith(("%(", "//", "\\\\")):
+        raise ValueError("Git config path must be an unambiguous local path.")
+    if value.startswith("~"):
+        if not allow_home or not value.startswith(("~/", "~\\")):
+            raise ValueError("Git config path must be an unambiguous local path.")
+        return Path.home().resolve() / value[2:]
     path = Path(value)
-    if not value or value.startswith(("~", "%(", "//", "\\\\")) or (path.anchor and not path.is_absolute()):
+    if path.anchor and not path.is_absolute():
         raise ValueError("Git config path must be an unambiguous local path.")
     return base / path
 
 
-def _check_git_configs(root: Path, git: Path, metadata: Path) -> None:
-    count = 0
+def _decode_git_value(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if not _GIT_VALUE.fullmatch(raw):
+        raise ValueError("Invalid Git config value.")
+    return re.sub(r'\\(.)|"', lambda m: _GIT_ESCAPES[m[1]] if m[1] else "", raw.strip())
 
-    def check(path: Path, depth: int) -> None:
-        nonlocal count
+
+def _parse_git_bool(raw: str | None) -> bool:
+    if raw is None:
+        return True
+    value = (_decode_git_value(raw) or "").lower()
+    if value in {"", "false", "no", "off"} or re.fullmatch(r"[+-]?(?:0+|0x0+)[kmg]?", value):
+        return False
+    if value in {"true", "yes", "on"} or re.fullmatch(r"[+-]?(?:[1-9][0-9]*|0x[0-9a-f]+)[kmg]?", value):
+        return True
+    raise ValueError("Invalid Git boolean value.")
+
+
+def _glob_to_regex(pattern: str, *, ignore_case: bool) -> re.Pattern[str]:
+    out = ["^"]
+    i, n = 0, len(pattern)
+    while i < n:
+        if pattern[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out), re.IGNORECASE if ignore_case else 0)
+
+
+def _include_if_matches(condition: str, git: Path, config_dir: Path, head_text: str) -> bool:
+    if condition.startswith(("gitdir:", "gitdir/i:")):
+        ignore_case = condition.startswith("gitdir/i:") or os.name == "nt"
+        raw_pat = condition.split(":", 1)[1].replace("\\", "/")
+        if raw_pat.startswith("~/"):
+            pat = Path.home().resolve().as_posix().rstrip("/") + "/" + raw_pat[2:]
+        elif raw_pat.startswith("./"):
+            pat = config_dir.as_posix().rstrip("/") + "/" + raw_pat[2:]
+        elif raw_pat.startswith("/") or (len(raw_pat) >= 2 and raw_pat[1] == ":"):
+            pat = raw_pat
+        else:
+            pat = "**/" + raw_pat
+        if pat.endswith("/"):
+            pat += "**"
+        regex = _glob_to_regex(pat, ignore_case=ignore_case)
+        git_posix = git.as_posix().rstrip("/")
+        return bool(regex.match(git_posix) or regex.match(git_posix + "/"))
+    if condition.startswith("onbranch:"):
+        if not head_text.startswith("ref: refs/heads/"):
+            return False
+        branch = head_text.removeprefix("ref: refs/heads/")
+        pat = condition.removeprefix("onbranch:")
+        if pat.endswith("/"):
+            pat += "**"
+        return bool(_glob_to_regex(pat, ignore_case=False).match(branch))
+    raise ValueError("Unsupported Git includeIf condition.")
+
+
+def _check_git_configs(root: Path, git: Path, metadata: Path, head_text: str) -> None:
+    count = 0
+    bare = False
+    worktree_val: str | None = None
+    format_version = 0
+    worktree_config_ext = False
+
+    def check(path: Path, depth: int, *, allow_extensions: bool) -> None:
+        nonlocal count, bare, worktree_val, format_version, worktree_config_ext
         try:
             config = _local_resolve(path)
         except FileNotFoundError:
             return
         count += 1
-        if (depth > 10 or count > 32 or not config.is_file()
-                or not any(config.is_relative_to(base) for base in (root, git, metadata))):
-            raise ValueError("Git config include is outside the permitted scope.")
+        if depth > 10 or count > 32 or not config.is_file():
+            raise ValueError("Git config include limit exceeded or not a regular file.")
         limit = 256 * 1024
         with config.open("rb") as stream:
             data = stream.read(limit + 1)
         if len(data) > limit or b"\0" in data:
             raise ValueError("Invalid or oversized Git config.")
         section = ""
+        subsection: str | None = None
         for line in _git_config_lines(data.decode("utf-8-sig").replace("\r\n", "\n")):
             if line.startswith("["):
                 header = _GIT_SECTION.fullmatch(line)
                 if header is None:
                     raise ValueError("Invalid Git config section.")
-                name, subsection, tail = header.groups()
-                section = name.lower() + ("." if subsection else "")
+                name, raw_sub, tail = header.groups()
+                section = name.lower()
+                subsection = re.sub(r"\\(.)", r"\1", raw_sub[1:-1]) if raw_sub is not None else None
                 line = tail.strip()
             if not line:
                 continue
             entry = _GIT_KEY.fullmatch(line)
             if entry is None or not section:
                 raise ValueError("Invalid Git config entry.")
-            key, value = entry[1].lower(), entry[2]
-            if value is not None:
-                if not _GIT_VALUE.fullmatch(value):
-                    raise ValueError("Invalid Git config value.")
-                value = re.sub(r'\\(.)|"', lambda m: _GIT_ESCAPES[m[1]] if m[1] else "", value.strip())
-            if section == "core" and key == "bare" and (value is None or (
-                value.lower() not in {"", "false", "no", "off"} and not re.fullmatch(r"[+-]?(?:0+|0x0+)[kmg]?", value.lower())
-            )):
-                raise ValueError("Bare Git repositories are not eligible.")
-            if section == "core" and key == "worktree":
-                if _local_resolve(_git_config_path(git, value or "")) != root:
-                    raise ValueError("Git worktree does not match the project root.")
-            if key == "path" and (section == "include" or section.startswith("includeif.")):
-                # Check conditional includes conservatively without evaluating Git's conditions.
-                check(_git_config_path(path.parent, value or ""), depth + 1)
+            key, raw_value = entry[1].lower(), entry[2]
+            if section == "core" and subsection is None:
+                if key == "bare":
+                    bare = _parse_git_bool(raw_value)
+                elif key == "worktree":
+                    worktree_val = _decode_git_value(raw_value) or ""
+                elif key == "repositoryformatversion" and allow_extensions:
+                    val = _decode_git_value(raw_value)
+                    if val is None:
+                        raise ValueError("Invalid repositoryformatversion.")
+                    format_version = int(val)
+            elif section == "extensions" and subsection is None and key == "worktreeconfig" and allow_extensions:
+                worktree_config_ext = _parse_git_bool(raw_value)
+            elif key == "path" and section == "include" and subsection is None:
+                val = _decode_git_value(raw_value) or ""
+                check(_git_config_path(config.parent, val, allow_home=True), depth + 1, allow_extensions=allow_extensions)
+            elif key == "path" and section == "includeif" and subsection is not None:
+                if _include_if_matches(subsection, git, config.parent, head_text):
+                    val = _decode_git_value(raw_value) or ""
+                    check(_git_config_path(config.parent, val, allow_home=True), depth + 1, allow_extensions=allow_extensions)
 
-    for path in dict.fromkeys((git / "config", metadata / "config", git / "config.worktree")):
-        check(path, 0)
+    check(metadata / "config", 0, allow_extensions=True)
+    if format_version >= 1 and worktree_config_ext:
+        check(git / "config.worktree", 0, allow_extensions=False)
+    if bare:
+        raise ValueError("Bare Git repositories are not eligible.")
+    if worktree_val is not None and str(_local_resolve(_git_config_path(git, worktree_val))) != str(root):
+        raise ValueError("Git worktree does not match the project root.")
+
+
+def _check_git_env(root: Path, git: Path, metadata: Path) -> None:
+    for variable, expected in (("GIT_WORK_TREE", root), ("GIT_DIR", git), ("GIT_COMMON_DIR", metadata)):
+        if variable in os.environ:
+            value = os.environ[variable]
+            if not value or value.startswith(("//", "\\\\")) or str(_local_resolve(Path(value))) != str(expected):
+                raise ValueError(f"{variable} redirects outside the authorized Git root.")
+
+
+def _read_git_pointer(file_path: Path, *, prefix: str = "") -> str:
+    raw = file_path.read_text(encoding="utf-8").rstrip("\r\n")
+    if prefix:
+        if not raw.startswith(prefix):
+            raise ValueError
+        raw = raw.removeprefix(prefix)
+    if not raw or "\n" in raw or "\r" in raw or raw.startswith(("//", "\\\\")):
+        raise ValueError
+    return raw
 
 
 def project_root(path: str | Path) -> Path:
@@ -207,15 +317,14 @@ def project_root(path: str | Path) -> Path:
         if root == root.parent or str(root) == str(Path.home().resolve()) or str(_local_resolve(git)) != str(git):
             raise ValueError
         if git.is_file():
-            pointer = git.read_text(encoding="utf-8").strip()
-            if not pointer.startswith("gitdir: "):
-                raise ValueError
-            git = _local_resolve(root / pointer.removeprefix("gitdir: "))
+            git = _local_resolve(root / _read_git_pointer(git, prefix="gitdir: "))
         head, common = git / "HEAD", git / "commondir"
-        if head.is_file() and _valid_git_head(head.read_text(encoding="utf-8").rstrip("\r\n")):
-            metadata = _local_resolve(git / common.read_text(encoding="utf-8").strip()) if common.is_file() else git
+        head_text = head.read_text(encoding="utf-8").rstrip("\r\n") if head.is_file() else ""
+        if head_text and _valid_git_head(head_text):
+            metadata = _local_resolve(git / _read_git_pointer(common)) if common.is_file() else git
             if (metadata / "objects").is_dir() and (metadata / "refs").is_dir():
-                _check_git_configs(root, git, metadata)
+                _check_git_env(root, git, metadata)
+                _check_git_configs(root, git, metadata, head_text)
                 return root
     except (OSError, RuntimeError, ValueError):
         pass
@@ -234,10 +343,15 @@ def _default_database() -> Path:
     if not directory.is_absolute() or directory.anchor.startswith(("//", "\\\\")):
         raise ValueError("Project authorization requires a local user data directory.")
     directory = directory.resolve()
-    path = directory / "ada" / "projects.db"
-    if directory.anchor.startswith(("//", "\\\\")) or path.resolve() != path:
+    app_dir = directory / "ada"
+    path = app_dir / "projects.db"
+    resolved = path.resolve()
+    if (directory.anchor.startswith(("//", "\\\\")) or app_dir.is_symlink() or path.is_symlink()
+            or os.path.normcase(str(resolved)) != os.path.normcase(str(path))):
         raise ValueError("Project authorization database must stay in the local user data directory.")
-    return path
+    if any((ancestor / ".git").exists() for ancestor in (resolved.parent, *resolved.parent.parents)):
+        raise ValueError("Project authorization database cannot reside inside a Git repository.")
+    return resolved
 
 
 class SqliteProjectAllowlistStore:

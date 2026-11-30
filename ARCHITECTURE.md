@@ -31,6 +31,46 @@ boundary, **not a sandbox or an in-process thread terminator**.
 | Memory | `memory_sqlite.py` / `memory.py` | Relevant bounded recall; atomic save/delete batches and actual committed results. |
 | STT / TTS | `voice_adapters.py` / `stt_worker.py`, `voice.py` | Independent lazy lifetimes: supervised microphone/Whisper subprocess; separate speech-output engine. |
 | Navigation | `browser_navigation_adapter.py` / isolated browser worker | Explicit URL/task only; output never enters memory, chat history, or TTS. |
+| `CapabilityKind.AGENT` | `CodingAgentPort` / `OpenCodeAgentAdapter` | Non-idempotent tasks, scoped to the local project allowlist. Never retry a prompt automatically. |
+
+### Local coding projects
+
+Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <alias|id>`
+on the ADA host with the same user account and data directory as ADA.
+The allowlist uses `%LOCALAPPDATA%/ada/projects.db` on Windows and
+`$XDG_DATA_HOME/ada/projects.db` on POSIX. Unset or nonlocal/relative values
+fall back to `~/AppData/Local` or `~/.local/share` as the data directory, and
+a default database path inside any Git repository is rejected.
+The allowlist never trusts `ada_state.db` from the working directory by default.
+`ProjectRegistryPort` accepts only exact canonical Git roots, verified with local
+`git` (`rev-parse` and `config --includes`), rejecting parent repositories, bare
+repositories, home or drive roots, mismatched `gitdir` backlinks (required for
+linked worktrees), or mismatched worktrees (`core.worktree`, active includes,
+`config.worktree`, or Git environment overrides). Malformed Git config or
+environment configuration is rejected.
+Removal and prompt admission are serialized per project inside the ADA process
+without creating sidecar lock files. Removing a record blocks new admissions
+without deleting the repository or stopping an admitted task; a separate CLI
+process does not lock an in-flight HTTP prompt request.
+
+With `OPENCODE_SERVER_PASSWORD` configured, `/estado` lists `agent.opencode`.
+Its probe checks configuration, not server reachability. Start OpenCode 2.4.2
+separately with `opencode serve --hostname 127.0.0.1 --port 4096` and the same
+password. ADA uses Basic Auth (`opencode`) and accepts a custom loopback origin
+via `OPENCODE_SERVER_URL`. It does not start OpenCode or follow redirects.
+
+Before submitting a prompt, the adapter checks the project's alias, ID, and root
+and verifies the session belongs to that project; for reused sessions it re-checks
+idleness after subscribing to `/api/event`. OpenCode 2.4.2 execution events carry
+`sessionID` only, so reused sessions must not be shared with concurrent external
+clients; the adapter requires an observed start and matching `inboxID` before
+attributing execution events and interrupts/fails closed on overlap or ambiguity.
+V2 tool and execution events drive
+live logs and terminal events; session diffs supply changed files and patches.
+Only explicit replies to a pending request are sent (`approve` → `once`,
+`reject` → `reject`). Cancel closes the stream and requests session interruption.
+The allowlist is not a filesystem sandbox; OpenCode still enforces its own
+tool permissions. No project or agent HTTP routes are added here.
 
 ### Headless composition
 

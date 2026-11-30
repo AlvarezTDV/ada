@@ -18,6 +18,7 @@ _HOSTS = ("127.0.0.1", "localhost")
 _DEFAULT_URL = "http://127.0.0.1:4096"
 _TOOL_EVENTS = {"session.tool.called", "session.tool.success", "session.tool.failed"}
 _TERMINAL_EVENTS = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
+_PERMISSION_EVENTS = {"permission.asked", "permission.replied"}
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _TRANSPORT_ERRORS = (httpx.HTTPError, httpx.StreamError, OSError)
 _TASK_ERRORS = (*_TRANSPORT_ERRORS, ValueError, KeyError, TypeError)
@@ -125,7 +126,8 @@ class OpenCodeAgentAdapter:
             directory = project_root(request.project_path)
         except ValueError:
             directory = None
-        if not project or directory is None or str(directory) != project.canonical_path:
+        if (not project or project.project_id != request.project_id or project.alias != request.project_alias
+                or directory is None or str(directory) != project.canonical_path):
             raise self._error("Project is not authorized.", ErrorCode.PERMISSION_DENIED)
         return directory
 
@@ -177,6 +179,11 @@ class OpenCodeAgentAdapter:
         may_be_running, interrupt_lock = Event(), Lock()
         interrupt_failures = []
 
+        def conflict():
+            return AgentEvent("error", {
+                "session_id": sid, "message": "OpenCode session had conflicting concurrent execution.",
+            })
+
         def interrupt():
             with interrupt_lock:
                 if not may_be_running.is_set():
@@ -202,7 +209,7 @@ class OpenCodeAgentAdapter:
                     mark_used()
                 if cancel.is_set():
                     return None
-                delivered = execution_active = own_execution_started = foreign_in_execution = False
+                delivered = execution_active = foreign_in_execution = False
                 previous_diff = []
                 for frame in frames:
                     if cancel.is_set():
@@ -211,13 +218,8 @@ class OpenCodeAgentAdapter:
                     if data.get("sessionID") != sid:
                         continue
                     if kind == "session.execution.started":
-                        if delivered:
-                            if own_execution_started:
-                                return AgentEvent("error", {
-                                    "session_id": sid,
-                                    "message": "OpenCode session had conflicting concurrent execution.",
-                                })
-                            own_execution_started = True
+                        if execution_active:
+                            return conflict()
                         execution_active = True
                         continue
                     if kind == "session.inbox.cancelled" and data.get("inboxID") == message_id:
@@ -230,18 +232,10 @@ class OpenCodeAgentAdapter:
                         inbox_id = data.get("inboxID")
                         if inbox_id == message_id:
                             if delivered or foreign_in_execution:
-                                return AgentEvent("error", {
-                                    "session_id": sid,
-                                    "message": "OpenCode session had conflicting concurrent execution.",
-                                })
+                                return conflict()
                             delivered = True
-                            if execution_active:
-                                own_execution_started = True
                         elif delivered:
-                            return AgentEvent("error", {
-                                "session_id": sid,
-                                "message": "OpenCode session had conflicting concurrent execution.",
-                            })
+                            return conflict()
                         else:
                             foreign_in_execution = True
                         continue
@@ -250,9 +244,13 @@ class OpenCodeAgentAdapter:
                             execution_active = False
                             foreign_in_execution = False
                         continue
+                    # Delivery and start may arrive in either order. Neither alone
+                    # authorizes attributing execution events to this request.
+                    if not execution_active and kind in _TOOL_EVENTS | _PERMISSION_EVENTS | _TERMINAL_EVENTS:
+                        return conflict()
                     if kind in _TOOL_EVENTS:
                         emit(AgentEvent("log", {"type": kind, "id": data["id"]}))
-                    elif kind in {"permission.asked", "permission.replied"}:
+                    elif kind in _PERMISSION_EVENTS:
                         self._permission_event(sid, kind, data, emit)
                     if kind in {"session.execution.failed", "session.execution.interrupted"}:
                         may_be_running.clear()

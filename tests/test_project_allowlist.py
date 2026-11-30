@@ -2,12 +2,14 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import sqlite3
+from subprocess import PIPE, Popen, TimeoutExpired
+import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
 import ada_projects
+from ada_adapters import projects_sqlite
 from ada_adapters.projects_sqlite import SqliteProjectAllowlistStore
 
 
@@ -142,37 +144,38 @@ class ProjectAllowlistTests(unittest.TestCase):
             make_git_metadata(root / ".git")
         p1 = self.store.add_project(first, "first")
         p2 = self.store.add_project(second, "second")
-        admitted, release, removal_started, removed_p1 = Event(), Event(), Event(), Event()
-
-        def hold_admission():
-            with self.store.admit_task(p1.project_id) as (project, mark_used):
-                self.assertEqual(project, p1)
-                admitted.set()
-                self.assertTrue(release.wait(3))
-                self.assertTrue(mark_used())
-
-        def remove_first():
-            removal_started.set()
-            if self.store.remove_project(p1.project_id):
-                removed_p1.set()
-
-        holder = Thread(target=hold_admission)
-        remover = Thread(target=remove_first)
-        holder.start()
-        try:
-            self.assertTrue(admitted.wait(2))
+        with self.store.admit_task(p1.project_id) as (project, mark_used):
+            self.assertEqual(project, p1)
             self.assertTrue(self.store.remove_project(p2.project_id))
             p3 = self.store.add_project(third, "third")
-            with self.store.admit_task(p3.project_id) as (project, mark_used):
-                self.assertEqual(project, p3)
-                self.assertTrue(mark_used())
-            remover.start()
-            self.assertTrue(removal_started.wait(1))
-            self.assertFalse(removed_p1.wait(0.15), "Removal overtook same-project admission")
-        finally:
-            release.set()
-            holder.join(3)
-            if remover.ident is not None:
-                remover.join(3)
-        self.assertTrue(removed_p1.is_set())
+            with self.store.admit_task(p3.project_id) as (other, mark_other_used):
+                self.assertEqual(other, p3)
+                self.assertTrue(mark_other_used())
+            remover = self.enterContext(Popen(
+                [sys.executable, "-B", ada_projects.__file__, "remove", p1.alias],
+                cwd=self.root, stdout=PIPE, stderr=PIPE, text=True,
+            ))
+            with self.assertRaises(TimeoutExpired):
+                remover.wait(timeout=7)
+            self.assertTrue(mark_used())
+        stdout, stderr = remover.communicate(timeout=5)
+        self.assertEqual((remover.returncode, stdout, stderr), (0, "", ""))
         self.assertIsNone(self.store.get_project(p1.project_id))
+        self.assertEqual(self.store.get_project(p3.project_id).alias, p3.alias)
+
+    def test_removal_does_not_follow_a_reused_alias(self):
+        make_git_metadata(self.root / ".git")
+        second = self.root / "second"
+        make_git_metadata(second / ".git")
+        first = self.store.add_project(self.root, "work")
+        real_gate = projects_sqlite._project_gate
+
+        def rebind(*args, **kwargs):
+            with patch.object(projects_sqlite, "_project_gate", real_gate):
+                self.assertTrue(self.store.remove_project(first.project_id))
+                self.store.add_project(second, first.alias)
+            return real_gate(*args, **kwargs)
+
+        with patch.object(projects_sqlite, "_project_gate", side_effect=rebind):
+            self.assertFalse(self.store.remove_project(first.alias))
+        self.assertEqual([project.canonical_path for project in self.store.list_projects()], [str(second)])

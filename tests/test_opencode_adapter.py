@@ -130,6 +130,8 @@ class OpenCodeAdapterTests(unittest.TestCase):
         task = AgentTaskRequest("unknown", "work", self.path, "Change a file")
         with self.assertRaises(CapabilityError):
             adapter.run_task(task, on_event=lambda _: None, cancel_event=Event())
+        with self.assertRaisesRegex(CapabilityError, "Project is not authorized."):
+            adapter.run_task(replace(self.task, project_alias="other"), on_event=self.fail, cancel_event=Event())
         with patch("ada_adapters.opencode_adapter.project_root", return_value=Path(self.path.swapcase())):
             with self.assertRaises(CapabilityError):
                 adapter.run_task(self.task, on_event=lambda _: None, cancel_event=Event())
@@ -271,6 +273,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
                                       frame("session.execution.started", sessionID="ses_a") +
                                       frame("session.execution.failed", sessionID="ses_a") +
                                       frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a") +
+                                      frame("session.execution.started", sessionID="ses_a") +
                                       frame("session.execution.succeeded", sessionID="ses_a"))
             if path == sid + "/prompt":
                 worker.start()
@@ -349,6 +352,19 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 frame("session.execution.started", sessionID="ses_a"),
                 frame("session.execution.succeeded", sessionID="ses_a"),
             )), True),
+            ("unobserved_start", b"".join((
+                frame("server.connected"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a"),
+                frame("permission.asked", sessionID="ses_a", id="per_a", action="edit", resources=[]),
+                frame("session.execution.succeeded", sessionID="ses_a"),
+            )), True),
+            ("second_start_before_delivery", b"".join((
+                frame("server.connected"),
+                frame("session.execution.started", sessionID="ses_a"),
+                frame("session.execution.started", sessionID="ses_a"),
+                frame("session.inbox.delivered", sessionID="ses_a", inboxID="msg_a"),
+                frame("session.execution.succeeded", sessionID="ses_a"),
+            )), True),
             ("inbox_cancelled", b"".join((
                 frame("server.connected"),
                 frame("session.inbox.cancelled", sessionID="ses_a", inboxID="msg_a"),
@@ -367,6 +383,8 @@ class OpenCodeAdapterTests(unittest.TestCase):
                         return httpx.Response(200, content=stream)
                     if path == "/api/session/ses_a/prompt":
                         return httpx.Response(200, json={"data": {"id": "msg_a"}})
+                    if path == "/api/session/ses_a/diff":
+                        return httpx.Response(200, json={"data": []})
                     if path == "/api/session/ses_a/interrupt":
                         return httpx.Response(204)
                     self.fail(path)
@@ -377,6 +395,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 self.assertEqual([e.kind for e in seen], ["error"])
                 self.assertEqual(seen[0].payload.get("session_id"), "ses_a")
                 self.assertEqual("/api/session/ses_a/interrupt" in calls, expect_interrupt)
+                self.assertNotIn("/api/session/ses_a/diff", calls)
 
     def test_terminal_diff_stream_or_os_error_preserves_completed_event(self):
         for exc in (httpx.StreamError("truncated"), OSError("connection reset")):

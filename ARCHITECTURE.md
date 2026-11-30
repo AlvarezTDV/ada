@@ -39,8 +39,11 @@ Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <a
 on the ADA host from the same working directory as ADA. `ProjectRegistryPort`
 stores exact canonical Git roots in `ada_state.db`; a parent repository is not
 enough. Git metadata must be valid; home and drive roots are not eligible.
-Removal and prompt admission are serialized. Removing a record blocks new
-tasks without deleting the repository or stopping an admitted task.
+Removal and prompt admission are serialized per project, including between the
+CLI and ADA processes. Removing a record blocks new tasks without deleting the
+repository or stopping an admitted task.
+Keep the adjacent `*.admission-*.db` lock files in place while ADA or the CLI
+is running.
 
 With `OPENCODE_SERVER_PASSWORD` configured, `/estado` lists `agent.opencode`.
 Its probe checks configuration, not server reachability. Start OpenCode 2.4.2
@@ -48,10 +51,11 @@ separately with `opencode serve --hostname 127.0.0.1 --port 4096` and the same
 password. ADA uses Basic Auth (`opencode`) and accepts a custom loopback origin
 via `OPENCODE_SERVER_URL`. It does not start OpenCode or follow redirects.
 
-The adapter verifies the session's project before submitting a prompt,
-filters the global SSE feed to that session, correlates delivery by `inboxID`,
-and fails closed with interruption if another inbox delivery or overlapping
-execution occurs on the same session. V2 tool and execution events drive
+Before submitting a prompt, the adapter checks the project's alias, ID, and root
+and verifies the session belongs to that project. It filters the global SSE feed
+to that session and requires an observed start and matching `inboxID` before
+attributing execution events. If those are ambiguous, it interrupts and fails closed.
+V2 tool and execution events drive
 live logs and terminal events; session diffs supply changed files and patches.
 Only explicit replies to a pending request are sent (`approve` → `once`,
 `reject` → `reject`). Cancel closes the stream and requests session interruption.

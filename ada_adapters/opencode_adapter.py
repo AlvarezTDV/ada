@@ -165,7 +165,7 @@ class OpenCodeAgentAdapter:
                     raise self._error("OpenCode session is already in use by ADA.")
                 self._active[sid] = (cancel_event, {})
             try:
-                outcome = self._run(sid, request, projects, on_event, cancel_event)
+                outcome = self._run(sid, directory, request, projects, on_event, cancel_event)
             finally:
                 with self._lock:
                     del self._active[sid]
@@ -174,7 +174,7 @@ class OpenCodeAgentAdapter:
         if outcome is not None and not cancel_event.is_set():
             on_event(outcome)
 
-    def _run(self, sid, request, projects, emit, cancel):
+    def _run(self, sid, directory, request, projects, emit, cancel):
         session = f"/api/session/{sid}"
         may_be_running, interrupt_lock = Event(), Lock()
         interrupt_failures = []
@@ -200,12 +200,20 @@ class OpenCodeAgentAdapter:
             with self._events(cancel, interrupt) as frames:
                 if cancel.is_set():
                     return None
+                if request.session_id:
+                    # Re-check ownership and idleness after /api/event connects so no
+                    # foreign execution can slip into the pre-subscription gap.
+                    self._session(directory, sid)
                 with projects.admit_task(request.project_id) as (project, mark_used):
                     self._authorize(project, request)
                     if cancel.is_set():
                         return None
-                    response = self._submit_prompt(session, request.prompt, may_be_running)
-                    message_id = response.json()["data"]["id"]
+                    try:
+                        response = self._submit_prompt(session, request.prompt, may_be_running)
+                        message_id = response.json()["data"]["id"]
+                    except BaseException:
+                        interrupt()
+                        raise
                     mark_used()
                 if cancel.is_set():
                     return None

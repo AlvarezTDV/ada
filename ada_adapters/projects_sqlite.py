@@ -2,40 +2,17 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import sqlite3
 from threading import Condition, Lock
-from time import sleep
 from uuid import uuid4
 
 from ada_core import AuthorizedProject
 
 _HEX_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 _INVALID_REF_CHARS = set(" ~^:?*[\\")
-
-
-@contextmanager
-def _process_gate(db_key: str, project_id: str, *, exclusive: bool):
-    """Hold a SQLite lock on a separate database for this project's admission."""
-    digest = sha256(project_id.encode("utf-8")).hexdigest()
-    with closing(sqlite3.connect(f"{db_key}.admission-{digest}.db", timeout=5)) as db, db:
-        # Initialize a persistent header so even a read-only admission takes a shared lock.
-        while True:
-            try:
-                if not db.execute("PRAGMA user_version").fetchone()[0]:
-                    db.execute("PRAGMA user_version = 1")
-                db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN")
-                db.execute("PRAGMA user_version").fetchone()
-                break
-            except sqlite3.OperationalError as error:
-                if (error.sqlite_errorcode & 0xFF) != sqlite3.SQLITE_BUSY:
-                    raise
-                db.rollback()
-                sleep(0.01)
-        yield
 
 
 class _ProjectGate:
@@ -95,8 +72,7 @@ def _project_gate(db_key: str, project_id: str, *, exclusive: bool):
         else:
             gate.acquire_shared()
         try:
-            with _process_gate(db_key, project_id, exclusive=exclusive):
-                yield
+            yield
         finally:
             if exclusive:
                 gate.release_exclusive()
@@ -115,7 +91,7 @@ def _valid_git_head(text: str) -> bool:
     if not text.startswith("ref: "):
         return False
     ref = text[5:]
-    if not ref.startswith("refs/") or ".." in ref or "@{" in ref or ref == "@":
+    if not ref.startswith("refs/") or ".." in ref or "@{" in ref:
         return False
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _INVALID_REF_CHARS for ch in ref):
         return False
@@ -229,9 +205,6 @@ class SqliteProjectAllowlistStore:
 
     @contextmanager
     def admit_task(self, project_id: str):
-        if self.get_project(project_id) is None:
-            yield None, lambda: False
-            return
         with _project_gate(self._gate_key, project_id, exclusive=False):
             project = self.get_project(project_id)
 

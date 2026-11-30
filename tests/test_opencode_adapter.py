@@ -46,7 +46,9 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.store = SqliteProjectAllowlistStore(root / "ada_state.db")
         project = self.store.add_project(root, "work")
         self.task = AgentTaskRequest(project.project_id, "work", self.path, "Change a file")
-        self.enterContext(patch.dict(os.environ, {"OPENCODE_SERVER_PASSWORD": "test-password"}))
+        env = dict(os.environ, OPENCODE_SERVER_PASSWORD="test-password")
+        env.pop("OPENCODE_SERVER_URL", None)
+        self.enterContext(patch.dict(os.environ, env, clear=True))
 
     def adapter(self, handler, **kwargs):
         client = self.enterContext(httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True))
@@ -213,7 +215,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 replace(self.task, session_id="ses_shared"), on_event=seen.append, cancel_event=Event(),
             )
         self.assertEqual([event.kind for event in seen], ["error"])
-        self.assertEqual((calls, db.read_bytes()), ([sid, "/api/event", sid + "/prompt"], before))
+        self.assertEqual((calls, db.read_bytes()), ([sid, "/api/event", sid, sid + "/prompt"], before))
 
     def test_cancel_interrupts_without_waiting_for_the_sse_read(self):
         release, interrupted, cancel = Event(), Event(), Event()
@@ -420,3 +422,84 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 self.adapter(serve).run_task(self.task, on_event=seen.append, cancel_event=Event())
                 self.assertEqual([(e.kind, e.payload) for e in seen],
                                  [("completed", {"session_id": "ses_a", "diff_available": False})])
+
+    def test_reused_session_rechecks_idleness_after_subscribe(self):
+        calls, session_checks = [], 0
+
+        def serve(request):
+            nonlocal session_checks
+            path = request.url.path
+            calls.append(path)
+            if path == "/api/session/ses_a":
+                session_checks += 1
+                times = {"busy": 0, "idle": 1} if session_checks == 1 else {"busy": 2, "idle": 1}
+                return httpx.Response(200, json={"data": {
+                    "id": "ses_a", "location": {"directory": self.path}, "time": times,
+                }})
+            if path == "/api/event":
+                return httpx.Response(200, content=frame("server.connected"))
+            self.fail(f"Unexpected request after busy re-check: {path}")
+
+        with self.assertRaisesRegex(CapabilityError, "already running"):
+            self.adapter(serve).run_task(
+                replace(self.task, session_id="ses_a"), on_event=self.fail, cancel_event=Event(),
+            )
+        self.assertEqual(calls, ["/api/session/ses_a", "/api/event", "/api/session/ses_a"])
+
+    def test_uncertain_prompt_interrupts_before_releasing_admission_gate(self):
+        removal_started, removed, interrupted = Event(), Event(), Event()
+        order, seen = [], []
+
+        def revoke():
+            removal_started.set()
+            if self.store.remove_project(self.task.project_id):
+                order.append("removed")
+                removed.set()
+
+        def serve(request):
+            path = request.url.path
+            if path == "/api/session":
+                return httpx.Response(200, json={"data": {"id": "ses_a", "location": {"directory": self.path}}})
+            if path == "/api/event":
+                return httpx.Response(200, content=frame("server.connected"))
+            if path == "/api/session/ses_a/prompt":
+                worker.start()
+                self.assertTrue(removal_started.wait(1))
+                self.assertFalse(removed.wait(0.1), "Revocation won before uncertain prompt timed out")
+                raise httpx.ReadTimeout("Timed out after sending", request=request)
+            if path == "/api/session/ses_a/interrupt":
+                self.assertFalse(removed.is_set(), "Gate released before interruption attempt")
+                order.append("interrupted")
+                interrupted.set()
+                return httpx.Response(204)
+            self.fail(path)
+
+        worker = Thread(target=revoke)
+        try:
+            self.adapter(serve).run_task(self.task, on_event=seen.append, cancel_event=Event())
+        finally:
+            if worker.ident is not None:
+                worker.join(2)
+        self.assertTrue(interrupted.is_set())
+        self.assertTrue(removed.is_set())
+        self.assertEqual(order, ["interrupted", "removed"])
+        self.assertEqual([e.kind for e in seen], ["error"])
+
+        project = self.store.add_project(self.path, "work")
+        uncertain_task = replace(self.task, project_id=project.project_id)
+
+        def serve_unconfirmed(request):
+            path = request.url.path
+            if path == "/api/session":
+                return httpx.Response(200, json={"data": {"id": "ses_b", "location": {"directory": self.path}}})
+            if path == "/api/event":
+                return httpx.Response(200, content=frame("server.connected"))
+            if path == "/api/session/ses_b/prompt":
+                raise httpx.ReadTimeout("Timed out", request=request)
+            if path == "/api/session/ses_b/interrupt":
+                raise httpx.ConnectError("Interrupt unreachable", request=request)
+            self.fail(path)
+
+        with self.assertRaises(CapabilityError) as ctx:
+            self.adapter(serve_unconfirmed).run_task(uncertain_task, on_event=self.fail, cancel_event=Event())
+        self.assertTrue(ctx.exception.side_effect_uncertain)

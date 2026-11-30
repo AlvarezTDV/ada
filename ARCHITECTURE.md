@@ -39,11 +39,10 @@ Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <a
 on the ADA host from the same working directory as ADA. `ProjectRegistryPort`
 stores exact canonical Git roots in `ada_state.db`; a parent repository is not
 enough. Git metadata must be valid; home and drive roots are not eligible.
-Removal and prompt admission are serialized per project, including between the
-CLI and ADA processes. Removing a record blocks new tasks without deleting the
-repository or stopping an admitted task.
-Keep the adjacent `*.admission-*.db` lock files in place while ADA or the CLI
-is running.
+Removal and prompt admission are serialized per project inside the ADA process
+without creating sidecar lock files. Removing a record blocks new admissions
+without deleting the repository or stopping an admitted task; a separate CLI
+process does not lock an in-flight HTTP prompt request.
 
 With `OPENCODE_SERVER_PASSWORD` configured, `/estado` lists `agent.opencode`.
 Its probe checks configuration, not server reachability. Start OpenCode 2.4.2
@@ -52,9 +51,11 @@ password. ADA uses Basic Auth (`opencode`) and accepts a custom loopback origin
 via `OPENCODE_SERVER_URL`. It does not start OpenCode or follow redirects.
 
 Before submitting a prompt, the adapter checks the project's alias, ID, and root
-and verifies the session belongs to that project. It filters the global SSE feed
-to that session and requires an observed start and matching `inboxID` before
-attributing execution events. If those are ambiguous, it interrupts and fails closed.
+and verifies the session belongs to that project; for reused sessions it re-checks
+idleness after subscribing to `/api/event`. OpenCode 2.4.2 execution events carry
+`sessionID` only, so reused sessions must not be shared with concurrent external
+clients; the adapter requires an observed start and matching `inboxID` before
+attributing execution events and interrupts/fails closed on overlap or ambiguity.
 V2 tool and execution events drive
 live logs and terminal events; session diffs supply changed files and patches.
 Only explicit replies to a pending request are sent (`approve` → `once`,

@@ -42,14 +42,12 @@ The allowlist uses `%LOCALAPPDATA%/ada/projects.db` on Windows and
 fall back to `~/AppData/Local` or `~/.local/share` as the data directory, and
 a default database path inside any Git repository is rejected.
 The allowlist never trusts `ada_state.db` from the working directory by default.
-`ProjectRegistryPort` accepts only exact canonical Git roots, not a parent
-repository, a bare repository, a home or drive root, or a mismatched worktree
-(`core.worktree` or `GIT_WORK_TREE`/`GIT_DIR`/`GIT_COMMON_DIR`).
-`gitdir` backlinks must target the project's `.git` marker and are required for linked worktrees.
-Only active Git configuration is evaluated (`config`, active `include`/`includeIf`,
-and `config.worktree` when `extensions.worktreeConfig` is enabled, regardless of format).
-`GIT_CONFIG_COUNT` and then `GIT_CONFIG_PARAMETERS` override runtime settings (last wins),
-not repository discovery. Malformed environment configuration is rejected.
+`ProjectRegistryPort` accepts only exact canonical Git roots, verified with local
+`git` (`rev-parse` and `config --includes`), rejecting parent repositories, bare
+repositories, home or drive roots, mismatched `gitdir` backlinks (required for
+linked worktrees), or mismatched worktrees (`core.worktree`, active includes,
+`config.worktree`, or Git environment overrides). Malformed Git config or
+environment configuration is rejected.
 Removal and prompt admission are serialized per project inside the ADA process
 without creating sidecar lock files. Removing a record blocks new admissions
 without deleting the repository or stopping an admitted task; a separate CLI

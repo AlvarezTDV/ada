@@ -156,7 +156,7 @@ class ProjectAllowlistTests(unittest.TestCase):
                 if filename == "included":
                     (git / "config").write_text("[include]\npath = included\n", encoding="ascii")
                 if filename == "cond_included":
-                    (git / "config").write_text('[includeIf "gitdir:./"]\npath = cond_included\n', encoding="ascii")
+                    (git / "config").write_text('[includeIf "onbranch:main"]\npath = cond_included\n', encoding="ascii")
                 (git / filename).write_text(value, encoding="ascii")
                 with self.assertRaisesRegex(ValueError, "local Git root"):
                     self.store.add_project(root)
@@ -181,7 +181,7 @@ class ProjectAllowlistTests(unittest.TestCase):
             '[includeIf "onbranch:other"]\n'
             'path = foreign.cfg\n'
             '[alias]\n'
-            'lg = log --format="%C(auto)\\s%h"\n',
+            'lg = log --format="%C(auto)%h\\t%s"\n',
             encoding="ascii",
         )
         self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
@@ -200,36 +200,28 @@ class ProjectAllowlistTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             projects_sqlite.project_root(self.root)
 
-    def test_format_zero_honors_enabled_worktree_config(self):
-        git = self.root / ".git"
+    def test_git_delegation_handles_wildmatch_relative_prefix_and_env_includes(self):
+        repo, foreign = self.root / "repo[1]", self.root / "foreign"
+        foreign.mkdir()
+        git = repo / ".git"
         make_git_metadata(git)
-        (git / "config").write_text("[core]\nrepositoryformatversion = 0\n[extensions]\nworktreeConfig = true\n")
-        (git / "config.worktree").write_text("[core]\nbare = true\n")
-        for env in ({}, {"GIT_CONFIG_PARAMETERS": "'extensions.worktreeConfig'='false'"}):
-            with patch.dict("os.environ", env), self.assertRaises(ValueError):
-                self.store.add_project(self.root)
-        self.assertEqual(self.store.list_projects(), ())
-        (git / "config").write_text("[extensions]\nworktreeConfig = false\n")
-        with patch.dict("os.environ", {"GIT_CONFIG_COUNT": "-0",
-                                       "GIT_CONFIG_PARAMETERS": "'extensions.worktreeConfig'='01'"}):
-            self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
+        inc = git / "inc.cfg"
+        inc.write_text(f"[core]\nworktree = {foreign.as_posix()}\n", encoding="utf-8")
 
-    def test_git_includeif_matches_character_classes(self):
-        git = self.root / ".git"
-        for pattern, matches in (
-            ("ma[i]n", True), ("m[a-c][!x]n", True), ("ma[^i]n", False),
-            ("m[[:alpha:]]in", True), ("m[[:digit:]]in", False),
-            (r"ma[\]i]n", True), ("ma[]i]n", True), ("ma[z-a]n", False),
-            ("m?i*", True), ("**/m[a]in", True),
-        ):
-            with self.subTest(pattern=pattern):
-                self.assertEqual(projects_sqlite._include_if_matches(
-                    f"onbranch:{pattern}", git, git, "ref: refs/heads/main"), matches)
-        self.assertFalse(projects_sqlite._glob_to_regex("[!x]", ignore_case=False).match("/"))
-        for pattern in ("**/caf[é]/.git", "**/caf[!x]/.git", "**/caf[é/.git"):
-            with self.subTest(pattern=pattern):
-                self.assertFalse(projects_sqlite._include_if_matches(
-                    f"gitdir:{pattern}", self.root / "café" / ".git", git, "ref: refs/heads/main"))
+        (git / "config").write_text('[includeIf "onbranch:[[:m]ain"]\npath = inc.cfg\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "local Git root"):
+            self.store.add_project(repo)
+
+        (repo / "includes.cfg").write_text('[includeIf "gitdir:./.git"]\npath = .git/inc.cfg\n', encoding="utf-8")
+        (git / "config").write_text('[include]\npath = ../includes.cfg\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "local Git root"):
+            self.store.add_project(repo)
+
+        (git / "config").write_text("", encoding="utf-8")
+        env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path", "GIT_CONFIG_VALUE_0": inc.as_posix()}
+        with patch.dict(os.environ, env), self.assertRaisesRegex(ValueError, "local Git root"):
+            self.store.add_project(repo)
+        self.assertEqual(self.store.add_project(repo).canonical_path, str(repo))
 
     def test_git_environment_config_is_ordered_and_fails_closed(self):
         git = self.root / ".git"

@@ -58,6 +58,7 @@ class ProjectAllowlistTests(unittest.TestCase):
         worktree.mkdir()
         (worktree / "commondir").write_text("../zeta/.git\n", encoding="ascii")
         (worktree / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+        (worktree / "gitdir").write_text("../alpha/.git\n", encoding="utf-8")
         (second / ".git").write_text("gitdir: ../worktree", encoding="utf-8")
         with patch("ada_adapters.projects_sqlite._now", return_value="2026-11-29T12:00:00+00:00"):
             zeta = self.store.add_project(first / ".." / "zeta")
@@ -151,6 +152,7 @@ class ProjectAllowlistTests(unittest.TestCase):
                 if filename == "common/config":
                     make_git_metadata(git / "common")
                     (git / "commondir").write_text("common\n", encoding="ascii")
+                    (git / "gitdir").write_text(".\n", encoding="ascii")
                 if filename == "included":
                     (git / "config").write_text("[include]\npath = included\n", encoding="ascii")
                 if filename == "cond_included":
@@ -183,6 +185,70 @@ class ProjectAllowlistTests(unittest.TestCase):
             encoding="ascii",
         )
         self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
+
+    def test_external_git_metadata_checks_its_backlink(self):
+        git = self.root / "metadata"
+        make_git_metadata(git)
+        marker, backlink = self.root / ".git", git / "gitdir"
+        marker.write_text("gitdir: metadata\n", encoding="ascii")
+        self.assertEqual(projects_sqlite.project_root(self.root), self.root)
+        backlink.write_text("../unregistered/.git\n", encoding="ascii")
+        with self.assertRaises(ValueError):
+            projects_sqlite.project_root(self.root)
+        backlink.unlink()
+        (git / "commondir").write_text(".\n", encoding="ascii")
+        with self.assertRaises(ValueError):
+            projects_sqlite.project_root(self.root)
+
+    def test_format_zero_honors_enabled_worktree_config(self):
+        git = self.root / ".git"
+        make_git_metadata(git)
+        (git / "config").write_text("[core]\nrepositoryformatversion = 0\n[extensions]\nworktreeConfig = true\n")
+        (git / "config.worktree").write_text("[core]\nbare = true\n")
+        for env in ({}, {"GIT_CONFIG_PARAMETERS": "'extensions.worktreeConfig'='false'"}):
+            with patch.dict("os.environ", env), self.assertRaises(ValueError):
+                self.store.add_project(self.root)
+        self.assertEqual(self.store.list_projects(), ())
+        (git / "config").write_text("[extensions]\nworktreeConfig = false\n")
+        with patch.dict("os.environ", {"GIT_CONFIG_COUNT": "-0",
+                                       "GIT_CONFIG_PARAMETERS": "'extensions.worktreeConfig'='01'"}):
+            self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
+
+    def test_git_includeif_matches_character_classes(self):
+        git = self.root / ".git"
+        for pattern, matches in (
+            ("ma[i]n", True), ("m[a-c][!x]n", True), ("ma[^i]n", False),
+            ("m[[:alpha:]]in", True), ("m[[:digit:]]in", False),
+            (r"ma[\]i]n", True), ("ma[]i]n", True), ("ma[z-a]n", False),
+            ("m?i*", True), ("**/m[a]in", True),
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(projects_sqlite._include_if_matches(
+                    f"onbranch:{pattern}", git, git, "ref: refs/heads/main"), matches)
+        self.assertFalse(projects_sqlite._glob_to_regex("[!x]", ignore_case=False).match("/"))
+        for pattern in ("**/caf[é]/.git", "**/caf[!x]/.git", "**/caf[é/.git"):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(projects_sqlite._include_if_matches(
+                    f"gitdir:{pattern}", self.root / "café" / ".git", git, "ref: refs/heads/main"))
+
+    def test_git_environment_config_is_ordered_and_fails_closed(self):
+        git = self.root / ".git"
+        make_git_metadata(git)
+        env = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "core.worktree",
+               "GIT_CONFIG_VALUE_0": "nonexistent", "GIT_CONFIG_KEY_1": "core.worktree",
+               "GIT_CONFIG_VALUE_1": "..", "GIT_CONFIG_KEY_2": "core.bare",
+               "GIT_CONFIG_VALUE_2": "false"}
+        with patch.dict("os.environ", env | {"GIT_CONFIG_VALUE_2": "true"}), self.assertRaises(ValueError):
+            self.store.add_project(self.root)
+        for extra in ({"GIT_CONFIG_COUNT": "-1"}, {"GIT_CONFIG_COUNT": "4"},
+                      {"GIT_CONFIG_PARAMETERS": "'core.bare'='false' malformed"},
+                      {"GIT_CONFIG_PARAMETERS": "'core.worktree'=''"}):
+            with self.subTest(extra=extra), patch.dict("os.environ", env | extra), self.assertRaises(ValueError):
+                self.store.add_project(self.root)
+        self.assertEqual(self.store.list_projects(), ())
+        params = "'core.bare=true' 'core.bare'= 'core.bare'='false' 'core.worktree'='..'"
+        with patch.dict("os.environ", env | {"GIT_CONFIG_PARAMETERS": params}):
+            self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
 
     def test_git_pointer_preserves_trailing_space_and_checks_git_env(self):
         pointer_file = self.root / "gitfile"

@@ -36,9 +36,14 @@ boundary, **not a sandbox or an in-process thread terminator**.
 ### Local coding projects
 
 Run `python ada_projects.py add <path> [--alias <alias>]`, `list`, or `remove <alias|id>`
-on the ADA host from the same working directory as ADA. `ProjectRegistryPort`
-stores exact canonical Git roots in `ada_state.db`; a parent repository is not
-enough. Git metadata must be valid; home and drive roots are not eligible.
+on the ADA host with the same user account and data directory as ADA.
+The allowlist uses `%LOCALAPPDATA%/ada/projects.db` on Windows and
+`$XDG_DATA_HOME/ada/projects.db` on POSIX. Unset or nonlocal/relative values
+fall back to `~/AppData/Local` or `~/.local/share` as the data directory.
+The allowlist never trusts `ada_state.db` from the working directory by default.
+`ProjectRegistryPort` accepts only exact canonical Git roots, not a parent
+repository, a bare repository, a home or drive root, or a mismatched worktree.
+Git config includes are bounded to local files within the project or its Git metadata.
 Removal and prompt admission are serialized per project inside the ADA process
 without creating sidecar lock files. Removing a record blocks new admissions
 without deleting the repository or stopping an admitted task; a separate CLI

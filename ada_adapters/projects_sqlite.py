@@ -13,6 +13,10 @@ from ada_core import AuthorizedProject
 
 _HEX_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 _INVALID_REF_CHARS = set(" ~^:?*[\\")
+_GIT_SECTION = re.compile(r'\[([a-z0-9.-]+)(?:[ \t]+("(?:[^"\\]|\\.)*"))?[ \t]*\](.*)', re.I | re.ASCII)
+_GIT_KEY = re.compile(r"([a-z][a-z0-9-]*)[ \t]*(?:=(.*))?", re.I | re.ASCII)
+_GIT_VALUE = re.compile(r'(?:[^"\\]|\\[btn"\\]|"(?:[^"\\]|\\[btn"\\])*")*')
+_GIT_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", '"': '"', "\\": "\\"}
 
 
 class _ProjectGate:
@@ -110,6 +114,92 @@ def _local_resolve(path: Path) -> Path:
     raise ValueError("Path must be local.")
 
 
+def _git_config_lines(text: str):
+    line = []
+    quoted = escaped = comment = False
+    for char in text + "\n":
+        if char == "\n":
+            if escaped:
+                line.pop()
+                escaped = False
+                continue
+            yield "".join(line).strip()
+            line.clear()
+            quoted = comment = False
+        elif not comment:
+            if not (escaped or quoted) and char in "#;":
+                comment = True
+                continue
+            line.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = not quoted
+    if line:
+        raise ValueError("Unterminated Git config continuation.")
+
+
+def _git_config_path(base: Path, value: str) -> Path:
+    path = Path(value)
+    if not value or value.startswith(("~", "%(", "//", "\\\\")) or (path.anchor and not path.is_absolute()):
+        raise ValueError("Git config path must be an unambiguous local path.")
+    return base / path
+
+
+def _check_git_configs(root: Path, git: Path, metadata: Path) -> None:
+    count = 0
+
+    def check(path: Path, depth: int) -> None:
+        nonlocal count
+        try:
+            config = _local_resolve(path)
+        except FileNotFoundError:
+            return
+        count += 1
+        if (depth > 10 or count > 32 or not config.is_file()
+                or not any(config.is_relative_to(base) for base in (root, git, metadata))):
+            raise ValueError("Git config include is outside the permitted scope.")
+        limit = 256 * 1024
+        with config.open("rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit or b"\0" in data:
+            raise ValueError("Invalid or oversized Git config.")
+        section = ""
+        for line in _git_config_lines(data.decode("utf-8-sig").replace("\r\n", "\n")):
+            if line.startswith("["):
+                header = _GIT_SECTION.fullmatch(line)
+                if header is None:
+                    raise ValueError("Invalid Git config section.")
+                name, subsection, tail = header.groups()
+                section = name.lower() + ("." if subsection else "")
+                line = tail.strip()
+            if not line:
+                continue
+            entry = _GIT_KEY.fullmatch(line)
+            if entry is None or not section:
+                raise ValueError("Invalid Git config entry.")
+            key, value = entry[1].lower(), entry[2]
+            if value is not None:
+                if not _GIT_VALUE.fullmatch(value):
+                    raise ValueError("Invalid Git config value.")
+                value = re.sub(r'\\(.)|"', lambda m: _GIT_ESCAPES[m[1]] if m[1] else "", value.strip())
+            if section == "core" and key == "bare" and (value is None or (
+                value.lower() not in {"", "false", "no", "off"} and not re.fullmatch(r"[+-]?(?:0+|0x0+)[kmg]?", value.lower())
+            )):
+                raise ValueError("Bare Git repositories are not eligible.")
+            if section == "core" and key == "worktree":
+                if _local_resolve(_git_config_path(git, value or "")) != root:
+                    raise ValueError("Git worktree does not match the project root.")
+            if key == "path" and (section == "include" or section.startswith("includeif.")):
+                # Check conditional includes conservatively without evaluating Git's conditions.
+                check(_git_config_path(path.parent, value or ""), depth + 1)
+
+    for path in dict.fromkeys((git / "config", metadata / "config", git / "config.worktree")):
+        check(path, 0)
+
+
 def project_root(path: str | Path) -> Path:
     try:
         root = _local_resolve(Path(path))
@@ -125,6 +215,7 @@ def project_root(path: str | Path) -> Path:
         if head.is_file() and _valid_git_head(head.read_text(encoding="utf-8").rstrip("\r\n")):
             metadata = _local_resolve(git / common.read_text(encoding="utf-8").strip()) if common.is_file() else git
             if (metadata / "objects").is_dir() and (metadata / "refs").is_dir():
+                _check_git_configs(root, git, metadata)
                 return root
     except (OSError, RuntimeError, ValueError):
         pass
@@ -135,9 +226,24 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def _default_database() -> Path:
+    variable, fallback = ("LOCALAPPDATA", "AppData/Local") if os.name == "nt" else ("XDG_DATA_HOME", ".local/share")
+    directory = Path(os.environ.get(variable, ""))
+    if not directory.is_absolute() or directory.anchor.startswith(("//", "\\\\")):
+        directory = Path.home() / fallback
+    if not directory.is_absolute() or directory.anchor.startswith(("//", "\\\\")):
+        raise ValueError("Project authorization requires a local user data directory.")
+    directory = directory.resolve()
+    path = directory / "ada" / "projects.db"
+    if directory.anchor.startswith(("//", "\\\\")) or path.resolve() != path:
+        raise ValueError("Project authorization database must stay in the local user data directory.")
+    return path
+
+
 class SqliteProjectAllowlistStore:
-    def __init__(self, db_path: str | Path = "ada_state.db"):
-        self._path = Path(db_path).absolute()
+    def __init__(self, db_path: str | Path | None = None):
+        self._path = _default_database() if db_path is None else Path(db_path).absolute()
+        self._default_path = db_path is None
         self._gate_key = os.path.normcase(str(self._path.resolve()))
 
     @contextmanager
@@ -145,6 +251,8 @@ class SqliteProjectAllowlistStore:
         if not create and not self._path.exists():
             yield None
             return
+        if create and self._default_path:
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         database = self._path.as_uri() + ("?mode=rwc" if create else "?mode=rw")
         with closing(sqlite3.connect(database, uri=True, timeout=5.0)) as db, db:
             db.execute("PRAGMA busy_timeout = 5000")

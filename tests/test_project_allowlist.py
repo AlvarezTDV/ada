@@ -1,5 +1,6 @@
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import chdir, closing, redirect_stderr, redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -87,6 +88,73 @@ class ProjectAllowlistTests(unittest.TestCase):
         self.assertIn(str(self.root), out.getvalue())
         self.assertIn("ada", err.getvalue())
         self.assertEqual(self.store.list_projects(), ())
+
+    def test_default_store_and_cli_ignore_checkout_database(self):
+        make_git_metadata(self.root / ".git")
+        self.store.add_project(self.root, "checkout")
+        before = self.db.read_bytes()
+        data = self.root / "user-data"
+        variable = "LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+        with chdir(self.root), patch.dict(os.environ, {variable: str(data)}):
+            store = SqliteProjectAllowlistStore()
+            self.assertEqual(store.list_projects(), ())
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(ada_projects.main(["list"]), 0)
+                self.assertEqual(ada_projects.main(["add", "missing"]), 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("local Git root", err.getvalue())
+            self.assertFalse(data.exists())
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(ada_projects.main(["add", "."]), 0)
+            self.assertTrue((data / "ada" / "projects.db").is_file())
+            self.assertEqual([project.alias for project in store.list_projects()], [self.root.name])
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_default_path_ignores_nonlocal_or_relative_environment(self):
+        root, home = self.root / "repo", self.root / "home"
+        make_git_metadata(root / ".git")
+        variable = "LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+        fallback = "AppData/Local" if os.name == "nt" else ".local/share"
+        if os.name == "nt":
+            values = ("relative", r"\\invalid\share", r"/\invalid\share")
+        else:
+            values = ("relative", "//invalid/share")
+        for i, env_path in enumerate(values):
+            with self.subTest(env_path=env_path), patch.dict(os.environ, {variable: env_path}):
+                with patch("pathlib.Path.home", return_value=home / str(i)):
+                    SqliteProjectAllowlistStore(None).add_project(root)
+                self.assertTrue((home / str(i) / fallback / "ada" / "projects.db").is_file())
+
+    def test_rejects_foreign_worktrees_and_bare_git_configs(self):
+        (self.root / "foreign").mkdir()
+        for filename, value in (
+            ("config", '[CoRe]\nworktree = "../../foreign" # another root\n'),
+            ("config.worktree", "[core]\nbare = true\n"),
+            ("common/config", "[core]\nworktree = ../../foreign\n"),
+            ("included", "[core]\nworktree = ../../foreign\n"),
+        ):
+            with self.subTest(filename=filename):
+                root = self.root / filename.replace("/", "-")
+                git = root / ".git"
+                make_git_metadata(git)
+                if filename == "common/config":
+                    make_git_metadata(git / "common")
+                    (git / "commondir").write_text("common\n", encoding="ascii")
+                if filename == "included":
+                    (git / "config").write_text("[include]\npath = included\n", encoding="ascii")
+                (git / filename).write_text(value, encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "local Git root"):
+                    self.store.add_project(root)
+                self.assertEqual(self.store.list_projects(), ())
+                self.assertFalse(self.db.exists())
+
+    def test_accepts_worktree_matching_the_git_root(self):
+        git = self.root / ".git"
+        make_git_metadata(git)
+        (git / "config").write_text('[include]\npath = "local settings"\n', encoding="ascii")
+        (git / "local settings").write_text('[core]\nworktree = ".." ; root\nbare = off\n', encoding="ascii")
+        self.assertEqual(self.store.add_project(self.root).canonical_path, str(self.root))
 
     def test_alias_cannot_shadow_another_project_id(self):
         first, second = self.root / "first", self.root / "second"

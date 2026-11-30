@@ -7,7 +7,7 @@ import sys
 from ada_adapters.projects_sqlite import SqliteProjectAllowlistStore
 
 
-def main(argv=None, db_path="ada_state.db") -> int:
+def main(argv=None, db_path=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="Authorize a local Git root.")
@@ -26,7 +26,7 @@ def main(argv=None, db_path="ada_state.db") -> int:
             projects = (store.add_project(args.path, args.alias),) if args.command == "add" else store.list_projects()
             for project in projects:
                 print(f"{project.project_id}\t{project.alias}\t{project.canonical_path}")
-    except (ValueError, sqlite3.Error) as error:
+    except (OSError, ValueError, sqlite3.Error) as error:
         print(error, file=sys.stderr)
         return 1
     return 0
